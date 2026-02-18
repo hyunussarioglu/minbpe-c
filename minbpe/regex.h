@@ -1,0 +1,33 @@
+/*
+ * regex.h
+ * Regex-based Byte Pair Encoding tokenizer.
+ * Handles regex splitting pattern and special tokens.
+ *
+ * Uses PCRE2 library for full regex support.
+ */
+
+#ifndef MINBPE_REGEX_H
+#define MINBPE_REGEX_H
+
+#include "base.h"
+
+/* RegexTokenizer structure */
+typedef struct {
+    Tokenizer base;
+} RegexTokenizer;
+
+/* Function prototypes */
+RegexTokenizer* regex_tokenizer_create(const char *pattern);
+void regex_tokenizer_destroy(RegexTokenizer *tok);
+void regex_tokenizer_train(RegexTokenizer *tok, const char *text, size_t vocab_size, bool verbose);
+void regex_tokenizer_register_special_tokens(RegexTokenizer *tok, const char **tokens, const int *indices, size_t num_tokens);
+int* regex_tokenizer_encode(RegexTokenizer *tok, const char *text, const char *allowed_special, size_t *out_len);
+int* regex_tokenizer_encode_ordinary(RegexTokenizer *tok, const char *text, size_t *out_len);
+char* regex_tokenizer_decode(RegexTokenizer *tok, const int *ids, size_t ids_len);
+
+/* Internal helpers */
+int* regex_encode_chunk(RegexTokenizer *tok, const uint8_t *text_bytes, size_t len, size_t *out_len);
+void regex_split_text(const char *text, const char *pattern, char ***chunks, size_t *num_chunks);
+int* regex_tokenizer_encode_with_specials(RegexTokenizer *tok, const char *text, size_t *out_len);
+
+#endif /* MINBPE_REGEX_H */
