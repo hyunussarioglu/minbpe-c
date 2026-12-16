@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <assert.h>
 #include <stdbool.h>
 #include "minbpe/basic.h"
 #include "minbpe/regex.h"
@@ -11,6 +10,7 @@
 /* Test framework */
 #define TEST_PASSED 0
 #define TEST_FAILED 1
+#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 
 typedef int (*test_func)(void);
 
@@ -78,13 +78,12 @@ char* unpack(const char* text) {
         const char* dirname = "tests/";
         char taylorswift_file[256];
         snprintf(taylorswift_file, sizeof(taylorswift_file), "%s%s", dirname, text + 5);
-        char* contents = read_file(taylorswift_file);
-        if (!contents) {
-            return NULL;
-        }
-        return contents;
+        return read_file(taylorswift_file);
     } else {
-        return strdup(text);
+        size_t length = strlen(text) + 1;
+        char *copy = malloc(length);
+        if (copy) memcpy(copy, text, length);
+        return copy;
     }
 }
 
@@ -126,7 +125,7 @@ tests
 */
 
 // test encode/decode identity for a few different strings
-int test_encode_decode_identity_basic() {
+int test_encode_decode_identity_basic(void) {
     BasicTokenizer* tokenizer = basic_tokenizer_create();
     ASSERT(tokenizer != NULL, "Failed to create BasicTokenizer");
 
@@ -152,7 +151,7 @@ int test_encode_decode_identity_basic() {
     return TEST_PASSED;
 }
 
-int test_encode_decode_identity_regex() {
+int test_encode_decode_identity_regex(void) {
     RegexTokenizer* tokenizer = regex_tokenizer_create(NULL); // Use default GPT-4 pattern
     ASSERT(tokenizer != NULL, "Failed to create RegexTokenizer");
 
@@ -178,14 +177,11 @@ int test_encode_decode_identity_regex() {
     return TEST_PASSED;
 }
 
-int test_encode_decode_identity_gpt4() {
+int test_encode_decode_identity_gpt4(void) {
     /* GPT-4 tokenizer is pretrained-only: we must load its model + shuffle. */
     GPT4Tokenizer* tokenizer = gpt4_tokenizer_create();
     ASSERT(tokenizer != NULL, "Failed to create GPT4Tokenizer");
 
-    /* These files must be generated separately using a Python helper that
-     * exports cl100k_base merges and byte shuffle in minbpe format.
-     */
     bool ok = gpt4_tokenizer_load(tokenizer,
                                   "models/gpt4.model",
                                   "models/gpt4.byteshuffle");
@@ -215,7 +211,7 @@ int test_encode_decode_identity_gpt4() {
 }
 
 // reference test to add more tests in the future
-int test_wikipedia_example_basic() {
+int test_wikipedia_example_basic(void) {
     /*
     Quick unit test, following along the Wikipedia example:
     https://en.wikipedia.org/wiki/Byte_pair_encoding
@@ -240,14 +236,14 @@ int test_wikipedia_example_basic() {
     ASSERT(tokenizer != NULL, "Failed to create BasicTokenizer");
 
     const char* text = "aaabdaaabac";
-    basic_tokenizer_train(tokenizer, text, 256 + 3, false);
+    ASSERT(basic_tokenizer_train(tokenizer, text, 256 + 3, false), "Basic training failed");
 
     size_t ids_len;
     int* ids = basic_tokenizer_encode(tokenizer, text, &ids_len);
     ASSERT(ids != NULL, "Failed to encode text");
 
     int expected_ids[] = {258, 100, 258, 97, 99};
-    size_t expected_len = sizeof(expected_ids) / sizeof(expected_ids[0]);
+    size_t expected_len = ARRAY_SIZE(expected_ids);
 
     ASSERT_INT_ARRAY_EQUAL(ids, ids_len, expected_ids, expected_len, "Wikipedia BPE example failed");
 
@@ -261,19 +257,19 @@ int test_wikipedia_example_basic() {
     return TEST_PASSED;
 }
 
-int test_wikipedia_example_regex() {
+int test_wikipedia_example_regex(void) {
     RegexTokenizer* tokenizer = regex_tokenizer_create(NULL);
     ASSERT(tokenizer != NULL, "Failed to create RegexTokenizer");
 
     const char* text = "aaabdaaabac";
-    regex_tokenizer_train(tokenizer, text, 256 + 3, false);
+    ASSERT(regex_tokenizer_train(tokenizer, text, 256 + 3, false), "Regex training failed");
 
     size_t ids_len;
     int* ids = regex_tokenizer_encode(tokenizer, text, "none", &ids_len);
     ASSERT(ids != NULL, "Failed to encode text");
 
     int expected_ids[] = {258, 100, 258, 97, 99};
-    size_t expected_len = sizeof(expected_ids) / sizeof(expected_ids[0]);
+    size_t expected_len = ARRAY_SIZE(expected_ids);
 
     ASSERT_INT_ARRAY_EQUAL(ids, ids_len, expected_ids, expected_len, "Wikipedia BPE example failed for RegexTokenizer");
 
@@ -287,14 +283,7 @@ int test_wikipedia_example_regex() {
     return TEST_PASSED;
 }
 
-int test_gpt4_special_tokens_handling() {
-    /* Sanity-check that GPT-4 tokenizer:
-     *  - can encode text containing special tokens with allowed_special="all"
-     *  - produces at least one of the known special token ids
-     *
-     * We do NOT compare to tiktoken here; instead we rely on the fact that
-     * the GPT-4 model files were exported from tiktoken's cl100k_base.
-     */
+int test_gpt4_reference_ids(void) {
     GPT4Tokenizer* tokenizer = gpt4_tokenizer_create();
     ASSERT(tokenizer != NULL, "Failed to create GPT4Tokenizer");
 
@@ -303,39 +292,56 @@ int test_gpt4_special_tokens_handling() {
                                   "models/gpt4.byteshuffle");
     ASSERT(ok, "Failed to load GPT-4 tokenizer model/byteshuffle (models/gpt4.*)");
 
-    size_t ids_len = 0;
-    int* ids = gpt4_tokenizer_encode(tokenizer, specials_string, "all", &ids_len);
-    ASSERT(ids != NULL, "Failed to encode specials_string with GPT4Tokenizer");
-    ASSERT(ids_len > 0, "Expected non-empty id sequence for specials_string");
-
-    /* Check that at least one known special token id appears. */
-    bool found_special = false;
-    for (size_t i = 0; i < ids_len; i++) {
-        if (ids[i] == 100257 || ids[i] == 100258 ||
-            ids[i] == 100259 || ids[i] == 100260 ||
-            ids[i] == 100276) {
-            found_special = true;
-            break;
-        }
-    }
-    ASSERT(found_special, "Expected at least one GPT-4 special token id in encoding");
-
+    /* Exact cl100k_base IDs from tiktoken, including all five special tokens. */
+    const int ordinary[] = {15339, 4513, 12340, 30, 320, 31495, 230, 75265, 243, 92245, 16715, 57037};
+    const int mixed[] = {
+        100257, 9906, 1917, 420, 374, 832, 2246, 198,
+        100257, 3112, 420, 374, 2500, 2246, 198,
+        100257, 100258, 3112, 420, 832, 706, 100260, 11460, 13, 100259, 435, 1829, 198,
+        100257, 5966, 2246, 12340, 62904, 233, 100276
+    };
+    const int literal[] = {27, 91, 8862, 728, 428, 91, 29};
+    size_t n;
+    int *ids = gpt4_tokenizer_encode(tokenizer, "hello123!!!? (안녕하세요!) 😉", "none", &n);
+    ASSERT(ids, "Ordinary encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, ordinary, ARRAY_SIZE(ordinary), "Ordinary token IDs differ");
     free(ids);
+
+    const int whitespace[] = {87189, 254, 236, 0};
+    ids = gpt4_tokenizer_encode(tokenizer, " \xE1\xA0\x8E!", "none", &n);
+    ASSERT(ids, "Encoding U+180E failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, whitespace, ARRAY_SIZE(whitespace), "Incorrect whitespace class");
+    free(ids);
+
+    ids = gpt4_tokenizer_encode(tokenizer, specials_string, "all", &n);
+    ASSERT(ids, "Mixed encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, mixed, ARRAY_SIZE(mixed), "Mixed token IDs differ");
+    char *decoded = gpt4_tokenizer_decode(tokenizer, ids, n);
+    ASSERT(decoded, "Mixed decoding failed");
+    ASSERT_STR_EQUAL(decoded, specials_string, "Mixed text and special tokens did not round-trip");
+    free(decoded);
+    free(ids);
+
+    ids = gpt4_tokenizer_encode(tokenizer, "<|endoftext|>", "none", &n);
+    ASSERT(ids, "Literal special-token encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, literal, ARRAY_SIZE(literal), "Expected literal text");
+    free(ids);
+    ids = gpt4_tokenizer_encode(tokenizer, specials_string, "none_raise", &n);
+    ASSERT(!ids && n == 0, "Expected rejection of disallowed special tokens");
     gpt4_tokenizer_destroy(tokenizer);
     return TEST_PASSED;
 }
 
-int test_save_load() {
+int test_save_load(void) {
     // take a bit more complex piece of text and train the tokenizer, chosen at random
     RegexTokenizer* tokenizer = regex_tokenizer_create(NULL);
     ASSERT(tokenizer != NULL, "Failed to create RegexTokenizer");
 
     // Train the tokenizer
-    regex_tokenizer_train(tokenizer, llama_text, 256 + 64, false);
-    regex_tokenizer_register_special_tokens(tokenizer,
-                                          (const char**)special_token_strings,
-                                          special_token_indices,
-                                          num_special_tokens);
+    ASSERT(regex_tokenizer_train(tokenizer, llama_text, 256 + 64, false), "Training failed");
+    ASSERT(regex_tokenizer_register_special_tokens(tokenizer, special_token_strings,
+                                                   special_token_indices, num_special_tokens),
+           "Special token registration failed");
 
     // Encode text
     size_t ids_len;
@@ -343,12 +349,12 @@ int test_save_load() {
     ASSERT(original_ids != NULL, "Failed to encode text");
 
     // Save tokenizer
-    tokenizer_save((Tokenizer*)tokenizer, "test_tokenizer_tmp");
+    ASSERT(tokenizer_save(&tokenizer->base, "test_tokenizer_tmp"), "Save failed");
 
     // Create new tokenizer and load
     RegexTokenizer* loaded_tokenizer = regex_tokenizer_create(NULL);
     ASSERT(loaded_tokenizer != NULL, "Failed to create new tokenizer");
-    tokenizer_load((Tokenizer*)loaded_tokenizer, "test_tokenizer_tmp.model");
+    ASSERT(tokenizer_load(&loaded_tokenizer->base, "test_tokenizer_tmp.model"), "Load failed");
 
     // Test decode(encode(x)) == x
     char* decoded = regex_tokenizer_decode(loaded_tokenizer, original_ids, ids_len);
@@ -376,12 +382,12 @@ int test_save_load() {
     return TEST_PASSED;
 }
 
-int test_save_load_empty_specials() {
+int test_save_load_empty_specials(void) {
     RegexTokenizer* tokenizer = regex_tokenizer_create(NULL);
     ASSERT(tokenizer != NULL, "Failed to create RegexTokenizer");
 
     // Train the tokenizer (no special tokens)
-    regex_tokenizer_train(tokenizer, llama_text, 256 + 64, false);
+    ASSERT(regex_tokenizer_train(tokenizer, llama_text, 256 + 64, false), "Training failed");
 
     // Encode text
     size_t ids_len;
@@ -389,12 +395,12 @@ int test_save_load_empty_specials() {
     ASSERT(original_ids != NULL, "Failed to encode text");
 
     // Save tokenizer
-    tokenizer_save((Tokenizer*)tokenizer, "test_tokenizer_empty_tmp");
+    ASSERT(tokenizer_save(&tokenizer->base, "test_tokenizer_empty_tmp"), "Save failed");
 
     // Create new tokenizer and load
     RegexTokenizer* loaded_tokenizer = regex_tokenizer_create(NULL);
     ASSERT(loaded_tokenizer != NULL, "Failed to create new tokenizer");
-    tokenizer_load((Tokenizer*)loaded_tokenizer, "test_tokenizer_empty_tmp.model");
+    ASSERT(tokenizer_load(&loaded_tokenizer->base, "test_tokenizer_empty_tmp.model"), "Load failed");
 
     // Test decode(encode(x)) == x
     char* decoded = regex_tokenizer_decode(loaded_tokenizer, original_ids, ids_len);
@@ -414,6 +420,213 @@ int test_save_load_empty_specials() {
     return TEST_PASSED;
 }
 
+static int test_retraining(void) {
+    BasicTokenizer *basic = basic_tokenizer_create();
+    RegexTokenizer *regex = regex_tokenizer_create(NULL);
+    ASSERT(basic && regex, "Failed to create tokenizers");
+    ASSERT(basic_tokenizer_train(basic, "aa", 257, false), "Initial Basic training failed");
+    ASSERT(regex_tokenizer_train(regex, "aa", 257, false), "Initial Regex training failed");
+    ASSERT(basic_tokenizer_train(basic, "bb", 257, false), "Basic retraining failed");
+    ASSERT(regex_tokenizer_train(regex, "bb", 257, false), "Regex retraining failed");
+    ASSERT(!basic_tokenizer_train(basic, "cc", 255, false), "Accepted undersized vocabulary");
+    ASSERT(!regex_tokenizer_train(regex, "cc", 257 + MAX_MERGES, false), "Accepted oversized vocabulary");
+
+    /* A stale "aa" merge would reuse ID 256, which now represents "bb". */
+    const int expected[] = {'a', 'a', 256};
+    size_t n;
+    int *ids = basic_tokenizer_encode(basic, "aabb", &n);
+    ASSERT(ids, "Basic encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Stale Basic merges");
+    free(ids);
+    ids = regex_tokenizer_encode(regex, "aabb", "none", &n);
+    ASSERT(ids, "Regex encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Stale Regex merges");
+    free(ids);
+
+    ASSERT(basic_tokenizer_train(basic, "", 257, false), "Empty Basic training failed");
+    ASSERT(regex_tokenizer_train(regex, "", 257, false), "Empty Regex training failed");
+    ASSERT(basic->base.num_merges == 0 && basic->base.vocab_size == 256, "Basic reset failed");
+    ASSERT(regex->base.num_merges == 0 && regex->base.vocab_size == 256, "Regex reset failed");
+    basic_tokenizer_destroy(basic);
+    regex_tokenizer_destroy(regex);
+    return TEST_PASSED;
+}
+
+static int test_overlap_and_tie_breaking(void) {
+    BasicTokenizer *tok = basic_tokenizer_create();
+    ASSERT(tok, "Failed to create BasicTokenizer");
+    /* After merging aa, (256, 256) is the first pair among four tied candidates. */
+    ASSERT(basic_tokenizer_train(tok, "aaaaabc", 258, false), "Training failed");
+    const int expected[] = {257, 'a', 'b', 'c'};
+    size_t n;
+    int *ids = basic_tokenizer_encode(tok, "aaaaabc", &n);
+    ASSERT(ids, "Encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Incorrect overlap or tie handling");
+    free(ids);
+    basic_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_custom_pattern_and_spaced_token(void) {
+    RegexTokenizer *tok = regex_tokenizer_create("[a-z]+");
+    ASSERT(tok, "Failed to create RegexTokenizer");
+    ASSERT(regex_tokenizer_train(tok, "-ab-cd!", 260, false), "Training failed");
+    const char *tokens[] = {"<|a b|>"};
+    const int special_ids[] = {500};
+    ASSERT(regex_tokenizer_register_special_tokens(tok, tokens, special_ids, 1), "Registration failed");
+    const char *empty[] = {""};
+    const int other_ids[] = {501};
+    ASSERT(!regex_tokenizer_register_special_tokens(tok, empty, other_ids, 1), "Accepted empty special token");
+    ASSERT(tokenizer_save(&tok->base, "test_tokenizer_tmp_custom"), "Save failed");
+    regex_tokenizer_destroy(tok);
+
+    tok = regex_tokenizer_create(NULL);
+    ASSERT(tok, "Failed to create RegexTokenizer");
+    ASSERT(tokenizer_load(&tok->base, "test_tokenizer_tmp_custom.model"), "Load failed");
+    remove("test_tokenizer_tmp_custom.model");
+    remove("test_tokenizer_tmp_custom.vocab");
+    const char *text = "-ab-cd!<|a b|>";
+    const int expected[] = {'-', 256, '-', 257, '!', 500};
+    size_t n;
+    int *ids = regex_tokenizer_encode(tok, text, "all", &n);
+    ASSERT(ids, "Custom encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Lost regex gaps or spaced token");
+    char *decoded = regex_tokenizer_decode(tok, ids, n);
+    ASSERT(decoded, "Custom decoding failed");
+    ASSERT_STR_EQUAL(decoded, text, "Custom pattern did not round-trip");
+    free(ids);
+    free(decoded);
+    regex_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_invalid_models(void) {
+    const char *bad_models[] = {
+        "minbpe v1\n",                     /* missing pattern and count */
+        "minbpe v1\n[\n0\n",              /* invalid regex */
+        "minbpe v1\n\n-1\n",              /* invalid count */
+        "minbpe v1\n\n1\n",               /* missing special */
+        "minbpe v1\n\n1\n<foo> 65\n",     /* byte ID collision */
+        "minbpe v1\n\n1\n<foo> 256\n97 98\n", /* merge ID collision */
+        "minbpe v1\n\n0\n256 98\n",       /* forward reference */
+        "minbpe v1\n\n0\n97 98\n97 98\n", /* duplicate merge */
+        "minbpe v1\n\n0\n97 98x\n"         /* trailing junk */
+    };
+    BasicTokenizer *tok = basic_tokenizer_create();
+    ASSERT(tok && basic_tokenizer_train(tok, "aa", 257, false), "Setup failed");
+    const char *path = "test_tokenizer_tmp_bad.model";
+    for (size_t i = 0; i < ARRAY_SIZE(bad_models); i++) {
+        FILE *f = fopen(path, "wb");
+        ASSERT(f, "Failed to create test model");
+        int rc = fputs(bad_models[i], f);
+        ASSERT(fclose(f) == 0 && rc >= 0, "Failed to write test model");
+        bool loaded = tokenizer_load(&tok->base, path);
+        remove(path);
+        if (loaded) fprintf(stderr, "Unexpectedly accepted model %zu\n", i);
+        ASSERT(!loaded, "Accepted invalid model");
+    }
+    /* Repeated doublings quickly exceed the expanded vocabulary budget. */
+    FILE *large = fopen(path, "wb");
+    ASSERT(large, "Failed to create oversized model");
+    fputs("minbpe v1\n\n0\n97 97\n", large);
+    for (int id = 256; id < 300; id++) fprintf(large, "%d %d\n", id, id);
+    ASSERT(fclose(large) == 0, "Failed to write oversized model");
+    bool loaded = tokenizer_load(&tok->base, path);
+    remove(path);
+    ASSERT(!loaded, "Accepted oversized expanded vocabulary");
+    size_t n;
+    int *ids = basic_tokenizer_encode(tok, "aa", &n);
+    ASSERT(ids && n == 1 && ids[0] == 256, "Failed load changed the trained model");
+    free(ids);
+    basic_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_gpt4_load_failure(void) {
+    GPT4Tokenizer *tok = gpt4_tokenizer_create();
+    ASSERT(tok && gpt4_tokenizer_load(tok, "models/gpt4.model", "models/gpt4.byteshuffle"),
+           "Failed to load GPT-4 model");
+    ASSERT(!gpt4_tokenizer_load(tok, "test_tokenizer_tmp_missing.model", "models/gpt4.byteshuffle"),
+           "Accepted missing GPT-4 model");
+    const char *path = "test_tokenizer_tmp_bad.byteshuffle";
+    FILE *f = fopen(path, "w");
+    ASSERT(f, "Failed to create shuffle file");
+    for (int i = 0; i < 256; i++) fprintf(f, "%d\n", i % 255);
+    ASSERT(fclose(f) == 0, "Failed to close shuffle file");
+    bool loaded = gpt4_tokenizer_load(tok, "models/gpt4.model", path);
+    remove(path);
+    ASSERT(!loaded, "Accepted duplicate shuffle entry");
+    size_t n;
+    int *ids = gpt4_tokenizer_encode(tok, "hello", "none", &n);
+    ASSERT(ids && n == 1 && ids[0] == 15339, "Failed load changed GPT-4 tokenizer");
+    free(ids);
+    gpt4_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_input_validation(void) {
+    RegexTokenizer *tok = regex_tokenizer_create(NULL);
+    ASSERT(tok, "Creation failed");
+    size_t n = 99;
+    int *ids = regex_tokenizer_encode(tok, "valid prefix \xFF", "none", &n);
+    ASSERT(!ids && n == 0, "Accepted malformed UTF-8");
+    int unknown[] = {-1};
+    ASSERT(!regex_tokenizer_decode(tok, unknown, 1), "Accepted unknown ID");
+    const char *specials[] = {"<x>", "<x>!"};
+    int duplicate[] = {256, 256};
+    ASSERT(!regex_tokenizer_register_special_tokens(tok, specials, duplicate, 2),
+           "Accepted duplicate special IDs");
+    int special_ids[] = {256, 257};
+    ASSERT(regex_tokenizer_register_special_tokens(tok, specials, special_ids, 2),
+           "Registration failed after rejected update");
+    ASSERT(!regex_tokenizer_train(tok, "aa", 257, false), "Merge overwrote registered special");
+    ids = regex_tokenizer_encode(tok, "<x>!<x>", "all", &n);
+    int expected[] = {257, 256};
+    ASSERT(ids, "Special encoding failed after rejected training");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Expected longest special first");
+    free(ids);
+    regex_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+/* Compare the incremental updates with a full recount at each merge. */
+static int test_training_against_recount(void) {
+    const char *cases[] = {
+        "abcabcaabcaaababcbcabbbaabaaaabaaa",
+        "aaaaaaaaaaabaabaaaaaaaaaaaaa",
+        "merhaba dünya! 🙂 dünya merhaba 🙂",
+        "xxyzxyzxyzyzxxxyzxxyzxyzyzxxxyz"
+    };
+    BasicTokenizer *tok = basic_tokenizer_create();
+    ASSERT(tok, "Creation failed");
+    for (size_t c = 0; c < ARRAY_SIZE(cases); c++) {
+        size_t len = strlen(cases[c]);
+        int *ids = malloc(len * sizeof(*ids));
+        ASSERT(ids, "Failed to allocate reference tokens");
+        for (size_t i = 0; i < len; i++) ids[i] = (unsigned char)cases[c][i];
+        ASSERT(basic_tokenizer_train(tok, cases[c], 256 + len, false), "Training failed");
+        size_t step = 0;
+        while (len > 1) {
+            StatsMap *stats = get_stats(ids, len, NULL);
+            ASSERT(stats, "Failed to count reference pairs");
+            TokenPair best = stats_map_max_pair(stats);
+            stats_map_destroy(stats);
+            ASSERT(step < tok->base.num_merges, "Training stopped early");
+            MergeEntry merge = tok->base.merges[step++];
+            ASSERT(merge.pair.first == best.first && merge.pair.second == best.second,
+                   "Incremental training disagrees with a full recount");
+            int *next = merge_tokens(ids, len, best, merge.idx, &len);
+            free(ids);
+            ASSERT(next, "Reference merge failed");
+            ids = next;
+        }
+        ASSERT(step == tok->base.num_merges, "Unexpected extra merges");
+        free(ids);
+    }
+    basic_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
 /* Test runner */
 
 test_case test_cases[] = {
@@ -422,14 +635,21 @@ test_case test_cases[] = {
     {"test_encode_decode_identity_gpt4",  test_encode_decode_identity_gpt4},
     {"test_wikipedia_example_basic", test_wikipedia_example_basic},
     {"test_wikipedia_example_regex",      test_wikipedia_example_regex},
-    {"test_gpt4_special_tokens_handling", test_gpt4_special_tokens_handling},
+    {"test_gpt4_reference_ids", test_gpt4_reference_ids},
     {"test_save_load", test_save_load},
     {"test_save_load_empty_specials", test_save_load_empty_specials},
+    {"test_training_against_recount", test_training_against_recount},
+    {"test_retraining", test_retraining},
+    {"test_overlap_and_tie_breaking", test_overlap_and_tie_breaking},
+    {"test_custom_pattern_and_spaced_token", test_custom_pattern_and_spaced_token},
+    {"test_input_validation", test_input_validation},
+    {"test_invalid_models", test_invalid_models},
+    {"test_gpt4_load_failure", test_gpt4_load_failure},
 };
 
 const size_t num_test_cases = sizeof(test_cases) / sizeof(test_cases[0]);
 
-int run_tests() {
+int run_tests(void) {
     printf("Running minbpe tokenizer tests...\n\n");
 
     for (size_t i = 0; i < num_test_cases; i++) {

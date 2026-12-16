@@ -9,7 +9,7 @@
  *  - applies the historical byte_shuffle / inverse_byte_shuffle mapping.
  *
  * The GPT4Tokenizer is PRETRAINED-ONLY: it cannot be trained or saved.
- * You must generate and ship a compatible .model file and a 256-entry
+ * Load the bundled cl100k_base .model file and its 256-entry
  * byte shuffle table (see README for details).
  */
 
@@ -46,12 +46,8 @@ void gpt4_tokenizer_train(GPT4Tokenizer *tok,
                           bool verbose);
 void gpt4_tokenizer_save(GPT4Tokenizer *tok, const char *file_prefix);
 
-/* Encoding / decoding, matching Python GPT4Tokenizer semantics.
- *
- * Note: decode() is only defined for sequences WITHOUT special tokens,
- * just like the Python implementation. For sequences that may contain
- * special tokens, use RegexTokenizer's decode instead.
- */
+/* After a successful load, ordinary and special IDs can be decoded together.
+ * Caller owns the returned buffers. NULL indicates failure. */
 int* gpt4_tokenizer_encode(GPT4Tokenizer *tok,
                            const char *text,
                            const char *allowed_special,

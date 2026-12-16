@@ -15,11 +15,13 @@ There are three tokenizers in this repository. Each one supports the usual token
 
 - **`minbpe/base.{c,h}`**  
   Base `Tokenizer` struct and shared logic:
-  - merge statistics and application
-  - vocabulary representation (byte tokens, merges, special tokens)
-  - helper utilities (`read_file`, `render_token`, etc.)
-  - `tokenizer_save` / `tokenizer_load` for `.model` / `.vocab` files  
-  This layer is not meant to be used directly; it is embedded inside the concrete tokenizers below.
+  - pair-to-rank index and in-place encoding
+  - dense vocabulary for ordinary IDs and separate lookup for sparse special IDs
+  - shared decoding, file reading and token rendering
+
+- **`minbpe/training.c`** maintains pair counts and a priority queue across merges. Only pairs touching a changed token need updates. Ties go to the first live occurrence in corpus order. The trainer uses more working memory to avoid rescanning the corpus. On a 64-bit build the position records take about 40 bytes per input byte in chunks of length two or more, plus an index of distinct pairs.
+
+- **`minbpe/model.c`** reads and writes the v1 model format and renders the human-readable vocabulary.
 
 - **`minbpe/basic.{c,h}`**  
   Implements **`BasicTokenizer`**, the simplest BPE tokenizer:
@@ -37,7 +39,7 @@ There are three tokenizers in this repository. Each one supports the usual token
 
 - **`minbpe/gpt4.{c,h}`**  
   Implements **`GPT4Tokenizer`**, a thin wrapper around `RegexTokenizer` that reproduces the GPT‑4 / `cl100k_base` tokenizer from [`tiktoken`](https://github.com/openai/tiktoken):
-  - hard‑codes the GPT‑4 regex pattern
+  - uses the split pattern from the bundled model
   - loads merges and special tokens from a pretrained model file
   - applies the historical 1‑byte permutation (`byte_shuffle` / `inverse_byte_shuffle`) before / after BPE  
   This tokenizer is **pretrained‑only**: it cannot be trained or saved from C. You must ship a compatible `gpt4.model` and `gpt4.byteshuffle` (see below).
@@ -89,6 +91,7 @@ From the project root:
 ```bash
 make           # builds the 'train' binary
 make test      # builds and runs the test suite
+make sanitize  # runs the tests with ASan, UBSan and leak detection on Linux
 make clean     # removes objects, binaries, and training outputs
 ```
 
@@ -99,32 +102,18 @@ On success you will have:
 
 ---
 
+### API and error handling
+
+Recompile callers against the updated headers. Basic and Regex training, special-token registration, model loading and saving now return `bool`. A failed training, registration or load leaves the previous tokenizer usable. Successful retraining replaces the old merges and keeps registered specials if their IDs still fit. Empty training input produces a byte-only model, plus any registered specials.
+
+- Input text is a NUL-terminated C string. Regex and GPT-4 expect valid UTF-8. Custom patterns preserve unmatched spans as separate chunks. PCRE2's `\C` byte escape is disabled to keep matches on character boundaries.
+- Free successful encode and decode results with `free()`. An empty encoding has a non-NULL buffer and length zero. On failure, encoding returns `NULL` and sets the output length to zero. Decoding an unknown ID returns `NULL`.
+- Training accepts vocabulary sizes from 256 through 131,072. The combined size of expanded token bytes defaults to 64 MiB to bound model expansion. You can override `MAX_VOCAB_BYTES` when compiling.
+- Load the bundled GPT-4 assets before encoding or decoding. The loader checks for 100,000 merges, a nonempty split pattern, the five standard special tokens and a permutation of all 256 bytes. The GPT-4 decoder accepts ordinary and special IDs in the same sequence.
+
 ### Training demo (`train`)
 
-By default, `train.c` reads text from `tests/taylorswift.txt` and trains vocabularies of size 512 for both `BasicTokenizer` and `RegexTokenizer`:
-
-```c
-int main(void) {
-    char *text = read_file("tests/taylorswift.txt");
-    if (!text) {
-        fprintf(stderr, "Error: Could not read training file.\n");
-        fprintf(stderr, "Please create tests/taylorswift.txt with training data.\n");
-        return 1;
-    }
-
-    BasicTokenizer *basic_tok = basic_tokenizer_create();
-    basic_tokenizer_train(basic_tok, text, 512, /*verbose=*/true);
-    tokenizer_save(&basic_tok->base, "models/basic");
-
-    RegexTokenizer *regex_tok = regex_tokenizer_create(NULL); // default GPT‑4 pattern
-    regex_tokenizer_train(regex_tok, text, 512, /*verbose=*/true);
-    tokenizer_save(&regex_tok->base, "models/regex");
-
-    /* ... cleanup ... */
-}
-```
-
-Run it with:
+By default, `train.c` reads text from `tests/taylorswift.txt` and trains vocabularies of size 512 for both `BasicTokenizer` and `RegexTokenizer`.
 
 ```bash
 # ensure tests/taylorswift.txt exists with some training text
@@ -229,7 +218,7 @@ print(enc.encode(text))
 # e.g. [15339, 4513, 12340, 30, 320, 31495, 230, 75265, 243, 92245, 16715, 57037]
 ```
 
-On the C side (assuming you have exported GPT‑4 merges and byte permutation into `models/gpt4.model` and `models/gpt4.byteshuffle`):
+The C example uses the model and byte permutation included in `models/`.
 
 ```c
 #include "minbpe/gpt4.h"
@@ -242,6 +231,7 @@ int main(void) {
     GPT4Tokenizer *tok = gpt4_tokenizer_create();
     if (!gpt4_tokenizer_load(tok, "models/gpt4.model", "models/gpt4.byteshuffle")) {
         fprintf(stderr, "Failed to load GPT‑4 tokenizer assets.\n");
+        gpt4_tokenizer_destroy(tok);
         return 1;
     }
 
@@ -332,10 +322,10 @@ For a vocabulary size of `vocab_size`:
 - **256 … vocab_size‑1** are used for merge tokens created during training.
 - **Special tokens** must use IDs **≥ vocab_size** and are registered explicitly.
 
-In the example above with `vocab_size = 32768`, the largest merge token ID will be 32767, so the first special token ID must be 32768, the next 32769, and so on. The `RegexTokenizer` API mirrors the Python version:
+In the example above with `vocab_size = 32768`, the largest merge token ID will be 32767, so 32768 is the first available special ID. IDs can be sparse. Register up to 16 unique names and IDs. Each name must contain 1–63 bytes, may include spaces, and must fit on a single line. The `RegexTokenizer` API mirrors the Python version:
 
 - **`allowed_special = "none"`**: treat special token strings as ordinary text.
-- **`allowed_special = "none_raise"`**: raise an error if any registered special token appears in the input.
+- **`allowed_special = "none_raise"`**: return `NULL` if any registered special token appears in the input.
 - **`allowed_special = "all"`**: split on special tokens and emit their IDs directly.
 
 The `GPT4Tokenizer` follows the same contract for `allowed_special`.
@@ -362,7 +352,7 @@ This writes:
 - **`mytokenizer.model`** – version marker, regex pattern, special tokens, and merge pairs.
 - **`mytokenizer.vocab`** – human‑readable vocabulary: each line shows the rendered token and, for merges, the two children it was created from.
 
-The tests in `tests/test_tokenizer.c` verify that saving and loading preserves encode/decode behavior.
+The v1 format stores one pattern or special token per line. Use escaped line breaks in patterns. Check the result of `tokenizer_save` before using either output file. The two writes are separate, so an I/O error may leave partial output.
 
 ---
 
@@ -376,13 +366,23 @@ They cover:
 - **Wikipedia BPE example** for both `BasicTokenizer` and `RegexTokenizer`.
 - **Special‑token handling** for GPT‑4 style tokens (`<|endoftext|>`, FIM tokens, etc.).
 - **Save/load invariants** with and without special tokens.
+- Exact GPT-4 reference IDs, mixed special tokens and Unicode whitespace.
+- Empty inputs, repeated training, overlapping merges, custom regex gaps and failed model loads.
 
-Run them with:
+Run `make test` for a normal build or `make sanitize` with GCC or Clang on Linux.
+
+### Benchmarks
+
+On Linux, `make benchmark` builds a shared library and runs a Python 3 script on the bundled corpus. The default run works offline with the Python standard library. It checks round trips and reports median elapsed time over three runs, excluding model loading.
 
 ```bash
-make test
-./test_tokenizer
+make benchmark
+make benchmark BENCH_ARGS=--train
+# Optional reference comparison, with tiktoken installed
+make benchmark BENCH_ARGS="--train --tiktoken"
 ```
+
+The reference check compares every ID against `cl100k_base`. The first run may download its vocabulary. To compare builds on the same machine, pass `--library /path/to/other/libminbpe.so` to `python3 benchmarks/compare.py`.
 
 ---
 

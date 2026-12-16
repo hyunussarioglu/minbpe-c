@@ -1,0 +1,11 @@
+*.o
+/train
+/test_tokenizer
+/test_sanitize
+/libminbpe.so
+/models/basic.model
+/models/basic.vocab
+/models/regex.model
+/models/regex.vocab
+/test_tokenizer_tmp*
+/test_tokenizer_empty_tmp*

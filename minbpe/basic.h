@@ -17,7 +17,7 @@ typedef struct {
 /* Function prototypes */
 BasicTokenizer* basic_tokenizer_create(void);
 void basic_tokenizer_destroy(BasicTokenizer *tok);
-void basic_tokenizer_train(BasicTokenizer *tok, const char *text, size_t vocab_size, bool verbose);
+bool basic_tokenizer_train(BasicTokenizer *tok, const char *text, size_t vocab_size, bool verbose);
 int* basic_tokenizer_encode(BasicTokenizer *tok, const char *text, size_t *out_len);
 char* basic_tokenizer_decode(BasicTokenizer *tok, const int *ids, size_t ids_len);
 
