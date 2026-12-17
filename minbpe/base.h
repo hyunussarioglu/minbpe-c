@@ -15,7 +15,11 @@
 #define MAX_PATTERN_LENGTH 256
 #define MAX_SPECIAL_TOKENS 16
 #define MAX_MERGES 130816
-#define MAX_VOCAB_SIZE 131072 // 256 + MAX_MERGES + MAX_SPECIAL_TOKENS
+#define MAX_VOCAB_SIZE (256 + MAX_MERGES + MAX_SPECIAL_TOKENS)
+/* A small model can specify exponentially long tokens via repeated doubling. */
+#ifndef MAX_VOCAB_BYTES
+#define MAX_VOCAB_BYTES (64u * 1024u * 1024u)
+#endif
 
 /* Pair structure for consecutive token pairs */
 typedef struct {
@@ -74,8 +78,13 @@ typedef struct {
 
     /* Vocabulary: int -> bytes */
     VocabEntry *vocab;
+    uint8_t *vocab_bytes; /* Owns all byte slices in vocab. */
     size_t vocab_size;
     size_t vocab_capacity;
+
+    /* Open-addressed pair -> token ID index. Zero marks an empty slot. */
+    int *merge_index;
+    size_t index_capacity;
 } Tokenizer;
 
 /* Function prototypes */
@@ -95,16 +104,11 @@ int stats_map_get(StatsMap *map, TokenPair pair);
 void stats_map_update(StatsMap *map, TokenPair pair);
 TokenPair stats_map_max_pair(StatsMap *map);
 
-/* Tokenizer functions */
+/* Loading replaces the model only on success. Save writes .vocab and .model. */
 Tokenizer* tokenizer_create(void);
 void tokenizer_destroy(Tokenizer *tok);
-void tokenizer_build_vocab(Tokenizer *tok);
-void tokenizer_save(Tokenizer *tok, const char *file_prefix);
-void tokenizer_load(Tokenizer *tok, const char *model_file);
-
-/* Virtual functions - to be implemented by subclasses */
-void tokenizer_train(Tokenizer *tok, const char *text, size_t vocab_size, bool verbose);
-int* tokenizer_encode(Tokenizer *tok, const char *text, size_t *out_len);
-char* tokenizer_decode(Tokenizer *tok, const int *ids, size_t ids_len);
+bool tokenizer_build_vocab(Tokenizer *tok);
+bool tokenizer_save(Tokenizer *tok, const char *file_prefix);
+bool tokenizer_load(Tokenizer *tok, const char *model_file);
 
 #endif /* MINBPE_BASE_H */

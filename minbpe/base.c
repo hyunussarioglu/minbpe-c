@@ -3,15 +3,14 @@
  * Implementation of the base Tokenizer and helper functions.
  */
 
-#include "base.h"
+#include "internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
 #include <limits.h>
 
 char* read_file(const char *filename) {
-    FILE *f = fopen(filename, "r");
+    FILE *f = fopen(filename, "rb");
     if (!f) {
         fprintf(stderr, "Error: Could not open file %s\n", filename);
         return NULL;
@@ -65,6 +64,7 @@ static size_t hash_pair(TokenPair pair, size_t capacity) {
 
 /* Create a statistics map */
 StatsMap* stats_map_create(size_t capacity) {
+    if (!capacity) return NULL;
     StatsMap *map = (StatsMap*)malloc(sizeof(StatsMap));
     if (!map) return NULL;
 
@@ -128,6 +128,7 @@ void stats_map_update(StatsMap *map, TokenPair pair) {
     
     // If not found, create new entry with count = 1
     entry = (StatsEntry*)malloc(sizeof(StatsEntry));
+    if (!entry) return;
     entry->pair = pair;
     entry->count = 1;
     entry->insertion_order = map->next_insertion_order++;
@@ -166,7 +167,8 @@ StatsMap* get_stats(const int *ids, size_t ids_len, StatsMap *counts) {
         counts = stats_map_create(4096);
     }
 
-    for (size_t i = 0; i < ids_len - 1; i++) {
+    if (!counts) return NULL;
+    for (size_t i = 0; i + 1 < ids_len; i++) {
         TokenPair pair = {ids[i], ids[i + 1]};
         stats_map_update(counts, pair);
     }
@@ -176,7 +178,9 @@ StatsMap* get_stats(const int *ids, size_t ids_len, StatsMap *counts) {
 
 /* Merge all occurrences of a pair with new token */
 int* merge_tokens(const int *ids, size_t ids_len, TokenPair pair, int idx, size_t *out_len) {
-    int *newids = (int*)malloc(ids_len * sizeof(int));
+    if (ids_len > SIZE_MAX / sizeof(int)) return NULL;
+    int *newids = malloc((ids_len ? ids_len : 1) * sizeof(int));
+    if (!newids) return NULL;
     size_t j = 0;
     size_t i = 0;
 
@@ -194,249 +198,247 @@ int* merge_tokens(const int *ids, size_t ids_len, TokenPair pair, int idx, size_
     return newids;
 }
 
-/* Replace control characters with escape sequences */
-void replace_control_characters(const char *s, char *out, size_t out_size) {
-    size_t out_idx = 0;
-
-    for (size_t i = 0; s[i] && out_idx < out_size - 1; i++) {
-        unsigned char ch = (unsigned char)s[i];
-
-        /* Check if it's a control character */
+/* Rendering is byte-length aware, including byte token 0. */
+void render_token(const uint8_t *token, size_t len, char *out, size_t size) {
+    if (!size) return;
+    size_t used = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned ch = token[i];
         if (ch < 32 || ch == 127) {
-            /* Write escape sequence */
-            int written = snprintf(out + out_idx, out_size - out_idx, "\\u%04x", ch);
-            if (written > 0) {
-                out_idx += written;
-            }
+            if (size - used <= 6) break;
+            snprintf(out + used, 7, "\\u%04x", ch);
+            used += 6;
         } else {
-            out[out_idx++] = ch;
+            if (size - used <= 1) break;
+            out[used++] = (char)ch;
         }
     }
-
-    out[out_idx] = '\0';
+    out[used] = '\0';
 }
 
-/* Render token bytes as string */
-void render_token(const uint8_t *token, size_t token_len, char *out, size_t out_size) {
-    /* Try to decode as UTF-8 */
-    char temp[256];
-    size_t temp_idx = 0;
-
-    for (size_t i = 0; i < token_len && temp_idx < sizeof(temp) - 1; i++) {
-        temp[temp_idx++] = token[i];
-    }
-    temp[temp_idx] = '\0';
-
-    replace_control_characters(temp, out, out_size);
+void replace_control_characters(const char *s, char *out, size_t size) {
+    render_token((const uint8_t *)s, strlen(s), out, size);
 }
 
-/* Find vocab entry by token ID */
-VocabEntry* vocab_find_by_idx(Tokenizer *tok, int idx) {
-    for (size_t i = 0; i < tok->vocab_size; i++) {
-        if (tok->vocab[i].idx == idx) {
-            return &tok->vocab[i];
-        }
+VocabEntry *vocab_find_by_idx(Tokenizer *tok, int idx) {
+    if (idx < 0) return NULL;
+    size_t regular = 256 + tok->num_merges;
+    if ((size_t)idx < regular && (size_t)idx < tok->vocab_size) return &tok->vocab[idx];
+    for (size_t i = regular; i < tok->vocab_size; i++) {
+        if (tok->vocab[i].idx == idx) return &tok->vocab[i];
     }
     return NULL;
 }
 
-/* Create a new tokenizer */
-Tokenizer* tokenizer_create(void) {
-    Tokenizer *tok = (Tokenizer*)calloc(1, sizeof(Tokenizer));
-    if (!tok) return NULL;
+void tokenizer_clear(Tokenizer *tok) {
+    free(tok->vocab);
+    free(tok->vocab_bytes);
+    free(tok->merge_index);
+    free(tok->merges);
+    free(tok->special_tokens);
+    *tok = (Tokenizer){0};
+}
 
-    /* Allocate merges */
+bool tokenizer_init(Tokenizer *tok) {
+    *tok = (Tokenizer){0};
     tok->merges_capacity = MAX_MERGES;
-    tok->merges = (MergeEntry*)calloc(tok->merges_capacity, sizeof(MergeEntry));
+    tok->merges = calloc(MAX_MERGES, sizeof(*tok->merges));
+    tok->special_tokens = calloc(MAX_SPECIAL_TOKENS, sizeof(*tok->special_tokens));
+    if (!tok->merges || !tok->special_tokens || !tokenizer_build_vocab(tok)) {
+        tokenizer_clear(tok);
+        return false;
+    }
+    return true;
+}
 
-    /* Allocate special tokens */
-    tok->special_tokens = (SpecialToken*)calloc(MAX_SPECIAL_TOKENS, sizeof(SpecialToken));
-
-    /* Allocate vocab */
-    tok->vocab_capacity = MAX_VOCAB_SIZE;
-    tok->vocab = (VocabEntry*)calloc(tok->vocab_capacity, sizeof(VocabEntry));
-
-    /* Initialize with 256 byte tokens */
-    tokenizer_build_vocab(tok);
-
+Tokenizer *tokenizer_create(void) {
+    Tokenizer *tok = malloc(sizeof(*tok));
+    if (tok && !tokenizer_init(tok)) {
+        free(tok);
+        return NULL;
+    }
     return tok;
 }
 
-/* Destroy a tokenizer */
 void tokenizer_destroy(Tokenizer *tok) {
-    if (!tok) return;
-
-    /* Free vocab entries */
-    for (size_t i = 0; i < tok->vocab_size; i++) {
-        if (tok->vocab[i].bytes) {
-            free(tok->vocab[i].bytes);
-        }
-    }
-
-    free(tok->vocab);
-    free(tok->merges);
-    free(tok->special_tokens);
+    if (tok) tokenizer_clear(tok);
     free(tok);
 }
 
-/* Build vocabulary from merges */
-void tokenizer_build_vocab(Tokenizer *tok) {
-    /* First 256 tokens are individual bytes */
-    tok->vocab_size = 0;
-
-    for (int i = 0; i < 256; i++) {
-        tok->vocab[i].idx = i;
-        tok->vocab[i].bytes = (uint8_t*)malloc(1);
-        tok->vocab[i].bytes[0] = (uint8_t)i;
-        tok->vocab[i].length = 1;
-        tok->vocab_size++;
-    }
-
-    /* Add merged tokens */
-    for (size_t i = 0; i < tok->num_merges; i++) {
-        /* Find vocab entries for p0 and p1 */
-        VocabEntry *token0 = vocab_find_by_idx(tok, tok->merges[i].pair.first);
-        VocabEntry *token1 = vocab_find_by_idx(tok, tok->merges[i].pair.second);
-
-        if (token0 && token1) {
-            tok->vocab[tok->vocab_size].idx = tok->merges[i].idx;
-            tok->vocab[tok->vocab_size].length = token0->length + token1->length;
-            tok->vocab[tok->vocab_size].bytes = (uint8_t*)malloc(tok->vocab[tok->vocab_size].length);
-            memcpy(tok->vocab[tok->vocab_size].bytes, token0->bytes, token0->length);
-            memcpy(tok->vocab[tok->vocab_size].bytes + token0->length, token1->bytes, token1->length);
-            tok->vocab_size++;
-        }
-    }
-
-    /* Add special tokens */
-    for (size_t i = 0; i < tok->num_special_tokens; i++) {
-        if (tok->vocab_size >= tok->vocab_capacity) break;
-        size_t len = strlen(tok->special_tokens[i].token);
-        tok->vocab[tok->vocab_size].idx = tok->special_tokens[i].idx;
-        tok->vocab[tok->vocab_size].length = len;
-        tok->vocab[tok->vocab_size].bytes = (uint8_t*)malloc(len);
-        memcpy(tok->vocab[tok->vocab_size].bytes, tok->special_tokens[i].token, len);
-        tok->vocab_size++;
-    }
+void tokenizer_swap(Tokenizer *a, Tokenizer *b) {
+    Tokenizer tmp = *a;
+    *a = *b;
+    *b = tmp;
 }
 
-/* Save tokenizer to files */
-void tokenizer_save(Tokenizer *tok, const char *file_prefix) {
-    char model_file[256];
-    char vocab_file[256];
-
-    snprintf(model_file, sizeof(model_file), "%s.model", file_prefix);
-    snprintf(vocab_file, sizeof(vocab_file), "%s.vocab", file_prefix);
-
-    /* Write model file */
-    FILE *f = fopen(model_file, "w");
-    if (!f) {
-        fprintf(stderr, "Error: Could not open %s for writing\n", model_file);
-        return;
+/* Linear probing at <= 50% load. IDs 256 and above index the merge array. */
+static size_t pair_slot(const MergeEntry *merges, const int *index, size_t capacity,
+                        TokenPair pair) {
+    size_t slot = hash_pair(pair, capacity);
+    while (index[slot]) {
+        TokenPair other = merges[index[slot] - 256].pair;
+        if (other.first == pair.first && other.second == pair.second) break;
+        slot = (slot + 1) % capacity;
     }
-
-    fprintf(f, "minbpe v1\n");
-    fprintf(f, "%s\n", tok->pattern);
-    fprintf(f, "%zu\n", tok->num_special_tokens);
-
-    for (size_t i = 0; i < tok->num_special_tokens; i++) {
-        fprintf(f, "%s %d\n", tok->special_tokens[i].token, tok->special_tokens[i].idx);
-    }
-
-    for (size_t i = 0; i < tok->num_merges; i++) {
-        fprintf(f, "%d %d\n", tok->merges[i].pair.first, tok->merges[i].pair.second);
-    }
-
-    fclose(f);
-
-    /* Write vocab file */
-    f = fopen(vocab_file, "w");
-    if (!f) {
-        fprintf(stderr, "Error: Could not open %s for writing\n", vocab_file);
-        return;
-    }
-
-    for (size_t i = 0; i < tok->vocab_size; i++) {
-        char rendered[256];
-        char rendered0[256];
-        char rendered1[256];
-        render_token(tok->vocab[i].bytes, tok->vocab[i].length, rendered, sizeof(rendered));
-        size_t j = 0;
-        while (j < tok->num_merges && tok->merges[j].idx != tok->vocab[i].idx) {
-            j++;
-        }
-        if (j < tok->num_merges) {
-            VocabEntry *token0 = vocab_find_by_idx(tok, tok->merges[j].pair.first);
-            VocabEntry *token1 = vocab_find_by_idx(tok, tok->merges[j].pair.second);
-
-            render_token(token0->bytes, token0->length, rendered0, sizeof(rendered0));
-            render_token(token1->bytes, token1->length, rendered1, sizeof(rendered1));
-            fprintf(f, "[%s][%s] -> [%s] %d\n", rendered0, rendered1, rendered, tok->vocab[i].idx);
-        }
-        else
-            fprintf(f, "[%s] %d\n", rendered, tok->vocab[i].idx);
-    }
-
-    fclose(f);
+    return slot;
 }
 
-/* Load tokenizer from model file */
-void tokenizer_load(Tokenizer *tok, const char *model_file) {
-    FILE *f = fopen(model_file, "r");
-    if (!f) {
-        fprintf(stderr, "Error: Could not open %s for reading\n", model_file);
-        return;
-    }
-
-    char line[256];
-
-    /* Read version */
-    if (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\n")] = 0;
-        if (strcmp(line, "minbpe v1") != 0) {
-            fprintf(stderr, "Error: Invalid model version\n");
-            fclose(f);
-            return;
-        }
-    }
-
-    /* Read pattern */
-    if (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\n")] = 0;
-        snprintf(tok->pattern, sizeof(tok->pattern), "%s", line);
-    }
-
-    /* Read special tokens */
-    if (fgets(line, sizeof(line), f)) {
-        tok->num_special_tokens = atoi(line);
-    }
-
+static bool specials_valid(const Tokenizer *tok) {
     for (size_t i = 0; i < tok->num_special_tokens; i++) {
-        if (fgets(line, sizeof(line), f)) {
-            char token[64];
-            int idx;
-            sscanf(line, "%s %d", token, &idx);
-            snprintf(tok->special_tokens[i].token, sizeof(tok->special_tokens[i].token), "%s", token);
-            tok->special_tokens[i].idx = idx;
+        const SpecialToken *s = &tok->special_tokens[i];
+        if (s->idx < (int)(256 + tok->num_merges) || !s->token[0] ||
+            strpbrk(s->token, "\r\n")) return false;
+        for (size_t j = 0; j < i; j++) {
+            const SpecialToken *prev = &tok->special_tokens[j];
+            if (s->idx == prev->idx || !strcmp(s->token, prev->token)) return false;
         }
     }
+    return true;
+}
 
-    /* Read merges */
-    tok->num_merges = 0;
-    int idx = 256;
-    while (fgets(line, sizeof(line), f)) {
-        int idx1, idx2;
-        if (sscanf(line, "%d %d", &idx1, &idx2) == 2) {
-            tok->merges[tok->num_merges].pair.first = idx1;
-            tok->merges[tok->num_merges].pair.second = idx2;
-            tok->merges[tok->num_merges].idx = idx;
-            tok->num_merges++;
-            idx++;
+/* Build both derived tables off to the side so a failed rebuild is reversible. */
+bool tokenizer_build_vocab(Tokenizer *tok) {
+    if (!tok || tok->num_merges > tok->merges_capacity ||
+        tok->num_special_tokens > MAX_SPECIAL_TOKENS || !specials_valid(tok)) return false;
+    size_t regular = 256 + tok->num_merges;
+    size_t size = regular + tok->num_special_tokens;
+    size_t capacity = 1;
+    while (capacity < 2 * tok->num_merges) capacity *= 2;
+    int *index = calloc(capacity, sizeof(*index));
+    VocabEntry *vocab = calloc(size, sizeof(*vocab));
+    if (!index || !vocab) goto fail;
+
+    /* Validate every reference and bound the total before allocating bytes. */
+    size_t total = 0;
+    for (size_t i = 0; i < size; i++) {
+        VocabEntry *entry = &vocab[i];
+        entry->idx = (int)i;
+        if (i < 256) {
+            entry->length = 1;
+        } else if (i < regular) {
+            MergeEntry merge = tok->merges[i - 256];
+            TokenPair pair = merge.pair;
+            if (merge.idx != (int)i || (size_t)pair.first >= i || (size_t)pair.second >= i)
+                goto fail;
+            size_t slot = pair_slot(tok->merges, index, capacity, pair);
+            if (index[slot]) goto fail;
+            index[slot] = merge.idx;
+            size_t left = vocab[pair.first].length, right = vocab[pair.second].length;
+            if (left > SIZE_MAX - right) goto fail;
+            entry->length = left + right;
+        } else {
+            const SpecialToken *s = &tok->special_tokens[i - regular];
+            entry->idx = s->idx;
+            entry->length = strlen(s->token);
         }
+        if (entry->length > MAX_VOCAB_BYTES - total) goto fail;
+        total += entry->length;
     }
 
-    fclose(f);
+    uint8_t *bytes = malloc(total);
+    if (!bytes) goto fail;
+    size_t pos = 0;
+    for (size_t i = 0; i < size; i++) {
+        uint8_t *dest = vocab[i].bytes = bytes + pos;
+        if (i < 256) {
+            *dest = (uint8_t)i;
+        } else if (i < regular) {
+            TokenPair pair = tok->merges[i - 256].pair;
+            const VocabEntry *left = &vocab[pair.first], *right = &vocab[pair.second];
+            memcpy(dest, left->bytes, left->length);
+            memcpy(dest + left->length, right->bytes, right->length);
+        } else {
+            memcpy(dest, tok->special_tokens[i - regular].token, vocab[i].length);
+        }
+        pos += vocab[i].length;
+    }
 
-    /* Rebuild vocabulary */
-    tokenizer_build_vocab(tok);
+    free(tok->vocab);
+    free(tok->vocab_bytes);
+    free(tok->merge_index);
+    tok->vocab = vocab;
+    tok->vocab_bytes = bytes;
+    tok->vocab_size = tok->vocab_capacity = size;
+    tok->merge_index = index;
+    tok->index_capacity = capacity;
+    return true;
+fail:
+    free(vocab);
+    free(index);
+    return false;
+}
+
+bool tokenizer_fit(Tokenizer *tok, const char *const *chunks, size_t num_chunks,
+                   size_t vocab_size, bool verbose) {
+    if (!tok || vocab_size < 256 || vocab_size > 256 + MAX_MERGES) return false;
+    Tokenizer *next = tokenizer_create();
+    if (!next) return false;
+    memcpy(next->pattern, tok->pattern, sizeof(next->pattern));
+    next->num_special_tokens = tok->num_special_tokens;
+    memcpy(next->special_tokens, tok->special_tokens,
+           tok->num_special_tokens * sizeof(*tok->special_tokens));
+    bool ok = tokenizer_train_chunks(next, chunks, num_chunks, vocab_size, verbose)
+              && tokenizer_build_vocab(next);
+    if (ok) tokenizer_swap(tok, next);
+    tokenizer_destroy(next);
+    return ok;
+}
+
+int *allocate_ids(size_t len) {
+    if (len > SIZE_MAX / sizeof(int)) return NULL;
+    return malloc((len ? len : 1) * sizeof(int));
+}
+
+/* Each step applies the lowest-ranked available merge left to right in place. */
+size_t encode_chunk(const Tokenizer *tok, const uint8_t *bytes, size_t n,
+                    const int *shuffle, int *ids) {
+    for (size_t i = 0; i < n; i++) ids[i] = shuffle ? shuffle[bytes[i]] : bytes[i];
+    while (n >= 2 && tok->num_merges) {
+        int best = INT_MAX;
+        for (size_t i = 1; i < n; i++) {
+            TokenPair pair = {ids[i - 1], ids[i]};
+            size_t slot = pair_slot(tok->merges, tok->merge_index, tok->index_capacity, pair);
+            int rank = tok->merge_index[slot];
+            if (rank && rank < best) best = rank;
+        }
+        if (best == INT_MAX) break;
+        TokenPair pair = tok->merges[best - 256].pair;
+        size_t written = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (i + 1 < n && ids[i] == pair.first && ids[i + 1] == pair.second) {
+                ids[written++] = best;
+                i++;
+            } else {
+                ids[written++] = ids[i];
+            }
+        }
+        n = written;
+    }
+    return n;
+}
+
+char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse) {
+    if (!tok || (n && !ids)) return NULL;
+    size_t len = 0;
+    for (size_t i = 0; i < n; i++) {
+        const VocabEntry *entry = vocab_find_by_idx(tok, ids[i]);
+        if (!entry || entry->length >= SIZE_MAX - len) return NULL;
+        len += entry->length;
+    }
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    size_t pos = 0;
+    for (size_t i = 0; i < n; i++) {
+        const VocabEntry *entry = vocab_find_by_idx(tok, ids[i]);
+        /* Specials are already literal text, never shuffled byte IDs. */
+        if (inverse && (size_t)ids[i] < 256 + tok->num_merges) {
+            for (size_t j = 0; j < entry->length; j++)
+                out[pos++] = (char)inverse[entry->bytes[j]];
+        } else {
+            memcpy(out + pos, entry->bytes, entry->length);
+            pos += entry->length;
+        }
+    }
+    out[pos] = '\0';
+    return out;
 }

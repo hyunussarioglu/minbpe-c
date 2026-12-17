@@ -2,7 +2,7 @@
 
 # Compiler and base flags (can be overridden from the environment)
 CC ?= gcc
-CFLAGS ?= -Wall -Wextra -O2 -std=c99 -I.
+CFLAGS ?= -Wall -Wextra -O2 -std=c99
 LDFLAGS ?= -lm
 
 # Detect platform (works on MSYS2/MinGW and POSIX systems)
@@ -32,56 +32,45 @@ else
   endif
 endif
 
-CFLAGS += $(PCRE2_CFLAGS)
-LDFLAGS += $(PCRE2_LDFLAGS)
+CPPFLAGS += -I. $(PCRE2_CFLAGS)
+LDLIBS += $(PCRE2_LDFLAGS)
+PYTHON ?= python3
 
-# Source files
-BASE_SRC  = minbpe/base.c
-BASIC_SRC = minbpe/basic.c
-REGEX_SRC = minbpe/regex.c
-GPT4_SRC  = minbpe/gpt4.c
-TEST_SRC  = tests/test_tokenizer.c
+SOURCES = minbpe/base.c minbpe/model.c minbpe/training.c minbpe/basic.c \
+          minbpe/regex.c minbpe/gpt4.c
+HEADERS = $(wildcard minbpe/*.h)
+OBJECTS = $(SOURCES:.c=.o)
+TEST_SRC = tests/test_tokenizer.c
+SANITIZERS = -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
 
-# Object files
-BASE_OBJ  = $(BASE_SRC:.c=.o)
-BASIC_OBJ = $(BASIC_SRC:.c=.o)
-REGEX_OBJ = $(REGEX_SRC:.c=.o)
-GPT4_OBJ  = $(GPT4_SRC:.c=.o)
-TEST_OBJ  = $(TEST_SRC:.c=.o)
+all: train
 
-# Executables
-TRAIN = train
-TEST = test_tokenizer
+train: $(OBJECTS) train.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-all: $(TRAIN)
+test_tokenizer: $(OBJECTS) $(TEST_SRC:.c=.o)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-# Build train program
-$(TRAIN): $(BASE_OBJ) $(BASIC_OBJ) $(REGEX_OBJ) $(GPT4_OBJ) train.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+%.o: %.c $(HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-# Build test program
-$(TEST): $(BASE_OBJ) $(BASIC_OBJ) $(REGEX_OBJ) $(GPT4_OBJ) $(TEST_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+test: test_tokenizer
+	./test_tokenizer
 
-# Compile object files
-%.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+# Keep instrumented and normal objects separate.
+sanitize: $(SOURCES) $(HEADERS) $(TEST_SRC)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -g $(SANITIZERS) $(LDFLAGS) -o test_sanitize $(SOURCES) $(TEST_SRC) $(LDLIBS)
+	ASAN_OPTIONS=detect_leaks=1 ./test_sanitize
 
-# Dependencies
-minbpe/base.o:  minbpe/base.c  minbpe/base.h
-minbpe/basic.o: minbpe/basic.c minbpe/basic.h minbpe/base.h
-minbpe/regex.o: minbpe/regex.c minbpe/regex.h minbpe/base.h
-minbpe/gpt4.o:  minbpe/gpt4.c  minbpe/gpt4.h  minbpe/regex.h minbpe/base.h
-train.o: train.c minbpe/basic.h minbpe/regex.h minbpe/base.h minbpe/gpt4.h
-tests/test_tokenizer.o: tests/test_tokenizer.c minbpe/basic.h minbpe/regex.h minbpe/gpt4.h minbpe/base.h
+libminbpe.so: $(SOURCES) $(HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ $(SOURCES) $(LDLIBS)
 
-# Test target
-test: $(TEST)
-	./$(TEST)
+benchmark: libminbpe.so
+	$(PYTHON) benchmarks/compare.py $(BENCH_ARGS)
 
 # Clean
 clean:
-	rm -f minbpe/*.o tests/*.o *.o $(TRAIN) $(TEST)
+	rm -f minbpe/*.o tests/*.o *.o train test_tokenizer test_sanitize libminbpe.so
 	# Only remove models produced by this repo's training binary.
 	# Keep pretrained/checked-in assets like models/gpt4.model.
 	rm -f models/basic.model models/basic.vocab
@@ -89,4 +78,4 @@ clean:
 	rm -f test_tokenizer_tmp* test_tokenizer_empty_tmp*
 
 # Phony targets
-.PHONY: all clean test
+.PHONY: all clean test sanitize benchmark

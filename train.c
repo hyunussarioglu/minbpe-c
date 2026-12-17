@@ -1,6 +1,5 @@
 /*
 Train our Tokenizers on some data, just to see them in action.
-The whole thing runs in ~5 seconds on my laptop.
 */
 
 #include <stdio.h>
@@ -31,23 +30,21 @@ int main(void) {
 
     clock_t t0 = clock();
 
-    // construct the Tokenizer object and kick off verbose training
     BasicTokenizer *basic_tok = basic_tokenizer_create();
-    basic_tokenizer_train(basic_tok, text, 512, true);
-    // writes two files in the models directory: name.model, and name.vocab
-    tokenizer_save(&basic_tok->base, "models/basic");
-
     RegexTokenizer *regex_tok = regex_tokenizer_create(NULL);
-    regex_tokenizer_train(regex_tok, text, 512, true);
-    tokenizer_save(&regex_tok->base, "models/regex");
+    bool ok = basic_tok && regex_tok &&
+              basic_tokenizer_train(basic_tok, text, 512, true) &&
+              tokenizer_save(&basic_tok->base, "models/basic") &&
+              regex_tokenizer_train(regex_tok, text, 512, true) &&
+              tokenizer_save(&regex_tok->base, "models/regex");
 
-    clock_t t1 = clock();
-
-    printf("Training took %.2f seconds\n", ((double)(t1 - t0)) / CLOCKS_PER_SEC);
-
+    if (ok) {
+        printf("Training took %.2f seconds\n", (double)(clock() - t0) / CLOCKS_PER_SEC);
+    } else {
+        fprintf(stderr, "Failed to train or save the tokenizers.\n");
+    }
     basic_tokenizer_destroy(basic_tok);
     regex_tokenizer_destroy(regex_tok);
     free(text);
-
-    return 0;
+    return ok ? 0 : 1;
 }
