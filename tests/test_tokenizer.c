@@ -322,6 +322,19 @@ int test_gpt4_reference_ids(void) {
     free(decoded);
     free(ids);
 
+    /* A dense whitespace run and a varied letter chunk separated by a
+     * special token and a 3+1 digit split. */
+    const char letters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    char long_text[1024];
+    snprintf(long_text, sizeof(long_text), "%513s<|endoftext|>1234%s%s%s%s%s",
+             "", letters, letters, letters, letters, letters);
+    const int runs[] = {58040, 58040, 58040, 5351, 39271, 100257, 4513, 19,
+                        68612, 77002, 68612, 77002, 68612, 77002, 68612, 77002, 68612, 77002};
+    ids = gpt4_tokenizer_encode(tokenizer, long_text, "all", &n);
+    ASSERT(ids, "Long GPT-4 encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, runs, ARRAY_SIZE(runs), "Incorrect IDs across chunk boundaries");
+    free(ids);
+
     ids = gpt4_tokenizer_encode(tokenizer, "<|endoftext|>", "none", &n);
     ASSERT(ids, "Literal special-token encoding failed");
     ASSERT_INT_ARRAY_EQUAL(ids, n, literal, ARRAY_SIZE(literal), "Expected literal text");
@@ -627,6 +640,73 @@ static int test_training_against_recount(void) {
     return TEST_PASSED;
 }
 
+/* A new token can participate only in later rules. Applying every rule in
+ * rank order gives a simple reference independent of the encoder's index. */
+static int check_encoding(BasicTokenizer *tok, const char *text) {
+    size_t len = strlen(text);
+    int *expected = malloc(len * sizeof(*expected));
+    ASSERT(expected, "Reference allocation failed");
+    for (size_t i = 0; i < len; i++) expected[i] = (unsigned char)text[i];
+    for (size_t i = 0; i < tok->base.num_merges; i++) {
+        MergeEntry merge = tok->base.merges[i];
+        int *next = merge_tokens(expected, len, merge.pair, merge.idx, &len);
+        free(expected);
+        ASSERT(next, "Reference merge failed");
+        expected = next;
+    }
+    size_t n;
+    int *ids = basic_tokenizer_encode(tok, text, &n);
+    ASSERT(ids, "Encoding failed");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, expected, len, "Encoding differs from rank-order merges");
+    free(ids);
+    free(expected);
+    return TEST_PASSED;
+}
+
+static int test_long_encoding(void) {
+    /* Deterministic varied ranks, plus overlapping matches of equal rank. */
+    char text[2049];
+    uint32_t state = 1;
+    for (size_t i = 0; i < sizeof(text) - 1; i++) {
+        state = state * 1664525u + 1013904223u;
+        text[i] = (char)('a' + (state >> 29));
+    }
+    memset(text, 'a', 5);
+    text[sizeof(text) - 1] = '\0';
+    BasicTokenizer *tok = basic_tokenizer_create();
+    ASSERT(tok && basic_tokenizer_train(tok, text, 384, false), "Training failed");
+    const size_t lengths[] = {2048, 257, 256, 255, 129, 128, 127};
+    for (size_t i = 0; i < ARRAY_SIZE(lengths); i++) {
+        text[lengths[i]] = '\0';
+        ASSERT(check_encoding(tok, text) == TEST_PASSED, "Dense merge comparison failed");
+    }
+    memset(text, '?', sizeof(text) - 1);
+    memcpy(text + 255, "aaaaa", 5);
+    memcpy(text + sizeof(text) - 3, "aa", 3);
+    ASSERT(check_encoding(tok, text) == TEST_PASSED, "Sparse merge comparison failed");
+    basic_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_regex_training_boundaries(void) {
+    /* Full recount over [a-z]+ matches and literal gaps, including singleton
+     * chunks that cannot supply either half of a pair across a boundary. */
+    const char *text = "!!x.y.z.a.a.b.aaaaa--abab!!abab--aaaaa.x.y.z!!";
+    const TokenPair expected[] = {
+        {'a', 'a'}, {'a', 'b'}, {'!', '!'}, {256, 256}, {259, 'a'}, {'-', '-'}, {257, 257}
+    };
+    RegexTokenizer *tok = regex_tokenizer_create("[a-z]+");
+    ASSERT(tok && regex_tokenizer_train(tok, text, 288, false), "Training failed");
+    ASSERT(tok->base.num_merges == ARRAY_SIZE(expected), "Unexpected regex merge count");
+    for (size_t i = 0; i < ARRAY_SIZE(expected); i++) {
+        TokenPair pair = tok->base.merges[i].pair;
+        ASSERT(pair.first == expected[i].first && pair.second == expected[i].second,
+               "Regex training disagrees with a per-chunk recount");
+    }
+    regex_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
 /* Test runner */
 
 test_case test_cases[] = {
@@ -639,6 +719,8 @@ test_case test_cases[] = {
     {"test_save_load", test_save_load},
     {"test_save_load_empty_specials", test_save_load_empty_specials},
     {"test_training_against_recount", test_training_against_recount},
+    {"test_regex_training_boundaries", test_regex_training_boundaries},
+    {"test_long_encoding", test_long_encoding},
     {"test_retraining", test_retraining},
     {"test_overlap_and_tie_breaking", test_overlap_and_tie_breaking},
     {"test_custom_pattern_and_spaced_token", test_custom_pattern_and_spaced_token},

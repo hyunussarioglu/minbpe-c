@@ -9,3 +9,4 @@
 /models/regex.vocab
 /test_tokenizer_tmp*
 /test_tokenizer_empty_tmp*
+/benchmarks/training_memory

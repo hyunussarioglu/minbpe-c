@@ -11,15 +11,19 @@ There are three tokenizers in this repository. Each one supports the usual token
 - **Decode** token IDs back to text.
 - **Save / load** models in a simple text format (`.model` / `.vocab`) where applicable.
 
+[See benchmarks against tiktoken and training memory measurements.](#benchmarks)
+
 ### Files and structure
 
 - **`minbpe/base.{c,h}`**  
   Base `Tokenizer` struct and shared logic:
-  - pair-to-rank index and in-place encoding
+  - pair-to-rank index and vocabulary construction
   - dense vocabulary for ordinary IDs and separate lookup for sparse special IDs
   - shared decoding, file reading and token rendering
 
-- **`minbpe/training.c`** maintains pair counts and a priority queue across merges. Only pairs touching a changed token need updates. Ties go to the first live occurrence in corpus order. The trainer uses more working memory to avoid rescanning the corpus. On a 64-bit build the position records take about 40 bytes per input byte in chunks of length two or more, plus an index of distinct pairs.
+- **`minbpe/encode.c`** applies learned merges. It scans short chunks and dense repeats in place, then uses an indexed priority queue for long chunks with sparse merges.
+
+- **`minbpe/training.c`** tracks pair counts and updates only the pairs touching a changed token. Ties go to the first live occurrence in corpus order. Compact positions take 16 bytes per input byte in chunks of length two or more on the default build. Regex training stores chunk boundaries and reads directly from the original input.
 
 - **`minbpe/model.c`** reads and writes the v1 model format and renders the human-readable vocabulary.
 
@@ -373,16 +377,93 @@ Run `make test` for a normal build or `make sanitize` with GCC or Clang on Linux
 
 ### Benchmarks
 
-On Linux, `make benchmark` builds a shared library and runs a Python 3 script on the bundled corpus. The default run works offline with the Python standard library. It checks round trips and reports median elapsed time over three runs, excluding model loading.
+On this Linux machine, the new encoder took **4.23 ms** to encode 32,768 uninterrupted random letters, down from **391.58 ms** in [`52f7412`](https://github.com/hyunussarioglu/minbpe-c/commit/52f7412534262508a605741096e5c93fe30c681b). The same change made little difference to a long run of one letter, where a linear pass already merges many pairs at once.
+
+#### Comparison with tiktoken
+
+Both Python interfaces take a `str` and return a `list[int]` for encoding, then reverse those types for decoding. The minbpe-c measurements include the benchmark's `ctypes` adapter, UTF-8 conversions, Python list and buffer creation, and freeing C results. The reference uses `tiktoken` 0.14.0 with `cl100k_base.encode_ordinary` and `decode`. **All 232,826 token IDs matched** across the nine inputs, and every decoded result reproduced the input bytes.
+
+Median milliseconds per call, lower is better.
+
+| Input | UTF-8 bytes | Tokens | minbpe-c encode | tiktoken encode | minbpe-c decode | tiktoken decode |
+|---|---:|---:|---:|---:|---:|---:|
+| Short prompt | 42 | 9 | 0.0237 | 0.0038 | 0.0029 | 0.0011 |
+| Bundled article | 185,767 | 49,297 | 14.402 | 22.827 | 2.396 | 2.355 |
+| Generated C source | 164,778 | 60,440 | 11.007 | 25.267 | 1.791 | 1.721 |
+| Multilingual and emoji | 108,544 | 46,080 | 5.111 | 9.003 | 1.237 | 1.030 |
+| JSON Lines | 158,207 | 53,296 | 8.573 | 19.132 | 1.515 | 1.475 |
+| Random letters, 1 KiB | 1,024 | 557 | 0.0674 | 0.0910 | 0.0169 | 0.0166 |
+| Random letters, 8 KiB | 8,192 | 4,420 | 0.966 | 1.313 | 0.163 | 0.180 |
+| Random letters, 32 KiB | 32,768 | 17,703 | 4.777 | 5.790 | 0.724 | 0.707 |
+| Repeated `a`, 8 KiB | 8,192 | 1,024 | 0.128 | 1.561 | 0.0322 | 0.0204 |
+
+In this run, minbpe-c encoded the larger inputs faster. tiktoken was faster on the short prompt and most decoding cases. Results depend on the text, machine and language bindings. Treat small differences, especially timings of a few microseconds, as noise.
+
+#### Long chunks before and after
+
+These timings isolate the minbpe-c encode call through `ctypes`, with UTF-8 input ready and the result still in C memory. They exclude converting the output to Python and freeing it. The speedups compare the two C builds.
+
+| Input | Encode at `52f7412` (ms) | New encode (ms) | Speedup |
+|---|---:|---:|---:|
+| Random letters, 1 KiB | 1.496 | 0.0824 | 18.1× |
+| Random letters, 8 KiB | 39.908 | 0.955 | 41.8× |
+| Random letters, 32 KiB | 391.583 | 4.233 | 92.5× |
+| Repeated `a`, 8 KiB | 0.109 | 0.105 | 1.04× |
+
+Long chunks with infrequent winning pairs use a min-heap ordered by merge rank, then by position. Each merge updates only its neighbors. The heap and links need about 20 bytes of scratch memory per remaining token on this build. Short chunks and dense repeats use the in-place scan, which also serves as a fallback when the heap cannot be allocated or indexed.
+
+#### Training memory
+
+The [memory benchmark](benchmarks/training_memory.c) trains a 512-token vocabulary on 16 concatenated copies of the article (2,972,272 bytes). Peak resident set size (RSS) includes the input, tokenizer and process overhead. Each number is the median of three fresh Linux processes measured with `getrusage`. Both trainers produced byte-identical `.model` files to the baseline on the single-article demo.
+
+| Trainer | Peak RSS at `52f7412` | New peak RSS | Reduction |
+|---|---:|---:|---:|
+| Basic | 117.70 MiB | 49.57 MiB | 57.9% |
+| Regex | 138.20 MiB | 52.07 MiB | 62.3% |
+
+The default trainer uses 32-bit positions for up to 4,294,967,295 bytes across chunks longer than one byte, subject to available memory. For larger corpora on 64-bit systems, rebuild with `make -B CFLAGS="-O2 -std=c99 -DMINBPE_WIDE_POSITIONS"`. This doubles the position record from 16 to 32 bytes. The pair index and regex boundaries require additional memory.
+
+#### Reproduce the measurements
+
+The test machine ran Debian 13 on an AMD EPYC 9V74 cloud CPU with GCC 14.2 (`-O2 -std=c99`), PCRE2 10.46 and Python 3.12.14. The timing runs used one logical CPU, one warm-up and seven measured calls per case. Model loading, input generation and result validation are outside the timers.
+
+[The script](benchmarks/compare.py) uses the bundled article, a fixed prompt, generated C functions and JSON records, and a repeated line of Turkish, Chinese, Japanese, Korean and emoji. The random cases are prefixes of one lowercase ASCII string generated with seed 42. The script prints tab-separated latency and throughput (decimal MB/s of original UTF-8 data) and stops on any ID or round-trip mismatch.
 
 ```bash
-make benchmark
-make benchmark BENCH_ARGS=--train
-# Optional reference comparison, with tiktoken installed
-make benchmark BENCH_ARGS="--train --tiktoken"
+# Linux, offline with the Python standard library
+make benchmark BENCH_ARGS="--suite --train"
+make benchmark-memory
+
+# Optional Python comparison. The first run may download cl100k_base.
+python3 -m pip install tiktoken==0.14.0
+make benchmark BENCH_ARGS="--suite --tiktoken --train"
 ```
 
-The reference check compares every ID against `cl100k_base`. The first run may download its vocabulary. To compare builds on the same machine, pass `--library /path/to/other/libminbpe.so` to `python3 benchmarks/compare.py`.
+The `minbpe-c` rows time the native API calls. Compare the `minbpe-c-python` and `tiktoken` rows for equivalent Python inputs and outputs. The optional `--train` flag times training on one copy of the article.
+
+<details>
+<summary>Compare with the previous C build on the same CPU</summary>
+
+Run from the repository root after building the current version. Pick a CPU available on your machine.
+
+```bash
+cpu=2
+before=$(mktemp -d)
+git archive 52f7412 | tar -x -C "$before"
+make -C "$before" libminbpe.so
+cc -O2 -std=c99 -I"$before" benchmarks/training_memory.c "$before"/minbpe/*.c -lpcre2-8 -lm -o "$before/rss"
+make libminbpe.so benchmarks/training_memory
+taskset -c "$cpu" python3 benchmarks/compare.py --suite --train --library "$before/libminbpe.so"
+taskset -c "$cpu" python3 benchmarks/compare.py --suite --train --tiktoken
+for run in 1 2 3; do
+    for trainer in basic regex; do
+        "$before/rss" "$trainer"
+        ./benchmarks/training_memory "$trainer"
+    done
+done
+```
+
+</details>
 
 ---
 
@@ -408,7 +489,7 @@ This is an educational / experimental C port meant to be **small, readable, and 
 
 Some possible future directions:
 
-- **Performance**: more optimized training/encoding loops for very large corpora and vocabularies.
+- Explore streaming training for corpora that exceed available memory.
 - **CLI tooling**: command‑line interface for training / encoding / decoding files.
 - **Additional pretrained tokenizers**: GPT‑2/3/3.5, Llama sentencepiece‑style tokenizers, etc.
 

@@ -56,12 +56,6 @@ char* read_file(const char *filename) {
     return content;
 }
 
-/* Hash function for token pairs */
-static size_t hash_pair(TokenPair pair, size_t capacity) {
-    size_t hash = ((size_t)pair.first * 73856093) ^ ((size_t)pair.second * 19349663);
-    return hash % capacity;
-}
-
 /* Create a statistics map */
 StatsMap* stats_map_create(size_t capacity) {
     if (!capacity) return NULL;
@@ -99,7 +93,7 @@ void stats_map_destroy(StatsMap *map) {
 
 /* Get count for a pair (returns 0 if not found) */
 int stats_map_get(StatsMap *map, TokenPair pair) {
-    size_t bucket = hash_pair(pair, map->capacity);
+    size_t bucket = pair_hash(pair) % map->capacity;
     StatsEntry *entry = map->buckets[bucket];
 
     while (entry) {
@@ -114,7 +108,7 @@ int stats_map_get(StatsMap *map, TokenPair pair) {
 
 // Update statistics map by incrementing count for pair or creating new entry
 void stats_map_update(StatsMap *map, TokenPair pair) {
-    size_t bucket = hash_pair(pair, map->capacity);
+    size_t bucket = pair_hash(pair) % map->capacity;
     StatsEntry *entry = map->buckets[bucket];
     
     // First, try to find existing entry
@@ -271,18 +265,6 @@ void tokenizer_swap(Tokenizer *a, Tokenizer *b) {
     *b = tmp;
 }
 
-/* Linear probing at <= 50% load. IDs 256 and above index the merge array. */
-static size_t pair_slot(const MergeEntry *merges, const int *index, size_t capacity,
-                        TokenPair pair) {
-    size_t slot = hash_pair(pair, capacity);
-    while (index[slot]) {
-        TokenPair other = merges[index[slot] - 256].pair;
-        if (other.first == pair.first && other.second == pair.second) break;
-        slot = (slot + 1) % capacity;
-    }
-    return slot;
-}
-
 static bool specials_valid(const Tokenizer *tok) {
     for (size_t i = 0; i < tok->num_special_tokens; i++) {
         const SpecialToken *s = &tok->special_tokens[i];
@@ -368,8 +350,8 @@ fail:
     return false;
 }
 
-bool tokenizer_fit(Tokenizer *tok, const char *const *chunks, size_t num_chunks,
-                   size_t vocab_size, bool verbose) {
+bool tokenizer_fit(Tokenizer *tok, const char *text, const size_t *ends,
+                   size_t num_chunks, size_t vocab_size, bool verbose) {
     if (!tok || vocab_size < 256 || vocab_size > 256 + MAX_MERGES) return false;
     Tokenizer *next = tokenizer_create();
     if (!next) return false;
@@ -377,7 +359,7 @@ bool tokenizer_fit(Tokenizer *tok, const char *const *chunks, size_t num_chunks,
     next->num_special_tokens = tok->num_special_tokens;
     memcpy(next->special_tokens, tok->special_tokens,
            tok->num_special_tokens * sizeof(*tok->special_tokens));
-    bool ok = tokenizer_train_chunks(next, chunks, num_chunks, vocab_size, verbose)
+    bool ok = tokenizer_train_chunks(next, text, ends, num_chunks, vocab_size, verbose)
               && tokenizer_build_vocab(next);
     if (ok) tokenizer_swap(tok, next);
     tokenizer_destroy(next);
@@ -387,34 +369,6 @@ bool tokenizer_fit(Tokenizer *tok, const char *const *chunks, size_t num_chunks,
 int *allocate_ids(size_t len) {
     if (len > SIZE_MAX / sizeof(int)) return NULL;
     return malloc((len ? len : 1) * sizeof(int));
-}
-
-/* Each step applies the lowest-ranked available merge left to right in place. */
-size_t encode_chunk(const Tokenizer *tok, const uint8_t *bytes, size_t n,
-                    const int *shuffle, int *ids) {
-    for (size_t i = 0; i < n; i++) ids[i] = shuffle ? shuffle[bytes[i]] : bytes[i];
-    while (n >= 2 && tok->num_merges) {
-        int best = INT_MAX;
-        for (size_t i = 1; i < n; i++) {
-            TokenPair pair = {ids[i - 1], ids[i]};
-            size_t slot = pair_slot(tok->merges, tok->merge_index, tok->index_capacity, pair);
-            int rank = tok->merge_index[slot];
-            if (rank && rank < best) best = rank;
-        }
-        if (best == INT_MAX) break;
-        TokenPair pair = tok->merges[best - 256].pair;
-        size_t written = 0;
-        for (size_t i = 0; i < n; i++) {
-            if (i + 1 < n && ids[i] == pair.first && ids[i + 1] == pair.second) {
-                ids[written++] = best;
-                i++;
-            } else {
-                ids[written++] = ids[i];
-            }
-        }
-        n = written;
-    }
-    return n;
 }
 
 char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse) {

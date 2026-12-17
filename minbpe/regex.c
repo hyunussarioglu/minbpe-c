@@ -37,7 +37,7 @@ bool regex_pattern_valid(const char *pattern) {
     return true;
 }
 
-/* Encoding consumes slices directly. Training keeps a copy of each chunk. */
+/* Both encoding and training visit slices of the original input. */
 typedef bool (*ChunkVisitor)(const char *text, size_t len, void *context);
 
 static bool visit_chunks(const char *text, size_t len, pcre2_code *re,
@@ -61,50 +61,70 @@ static bool visit_chunks(const char *text, size_t len, pcre2_code *re,
     return true;
 }
 
+/* Adjacent spans cover the entire subject, including unmatched text.
+ * One exclusive end per chunk is enough to recover every boundary. */
 typedef struct {
-    char **items;
+    const char *start;
+    size_t *ends;
     size_t count, capacity;
-} Chunks;
+} Boundaries;
 
-static bool append_chunk(const char *text, size_t len, void *context) {
-    Chunks *chunks = context;
+static bool record_end(const char *text, size_t len, void *context) {
+    Boundaries *chunks = context;
     if (chunks->count == chunks->capacity) {
-        if (chunks->capacity > SIZE_MAX / 2 / sizeof(char *)) return false;
+        if (chunks->capacity > SIZE_MAX / 2 / sizeof(size_t)) return false;
         size_t capacity = chunks->capacity ? chunks->capacity * 2 : 64;
-        char **items = realloc(chunks->items, capacity * sizeof(*items));
-        if (!items) return false;
-        chunks->items = items;
+        size_t *ends = realloc(chunks->ends, capacity * sizeof(*ends));
+        if (!ends) return false;
+        chunks->ends = ends;
         chunks->capacity = capacity;
     }
-    char *copy = malloc(len + 1);
-    if (!copy) return false;
-    memcpy(copy, text, len);
-    copy[len] = '\0';
-    chunks->items[chunks->count++] = copy;
+    chunks->ends[chunks->count++] = (size_t)(text - chunks->start) + len;
     return true;
 }
 
-static void free_chunks(char **chunks, size_t count) {
-    for (size_t i = 0; i < count; i++) free(chunks[i]);
-    free(chunks);
+static bool split_boundaries(const char *text, const char *pattern, Boundaries *chunks) {
+    pcre2_code *re = compile_pattern(pattern);
+    if (!re) return false;
+    pcre2_match_data *data = pcre2_match_data_create_from_pattern(re, NULL);
+    bool ok = data && visit_chunks(text, strlen(text), re, data, record_end, chunks);
+    pcre2_match_data_free(data);
+    pcre2_code_free(re);
+    return ok;
 }
 
+/* Keep the existing helper for callers requesting owned strings. Training
+ * takes the boundary array directly and never creates these copies. */
 bool regex_split_text(const char *text, const char *pattern, char ***chunks, size_t *num_chunks) {
     *chunks = NULL;
     *num_chunks = 0;
-    pcre2_code *re = compile_pattern(pattern);
-    if (!re) return false;
-    Chunks result = {0};
-    pcre2_match_data *data = pcre2_match_data_create_from_pattern(re, NULL);
-    bool ok = data && visit_chunks(text, strlen(text), re, data, append_chunk, &result);
-    pcre2_match_data_free(data);
-    pcre2_code_free(re);
-    if (!ok) {
-        free_chunks(result.items, result.count);
+    Boundaries spans = {.start = text};
+    if (!split_boundaries(text, pattern, &spans)) {
+        free(spans.ends);
         return false;
     }
-    *chunks = result.items;
-    *num_chunks = result.count;
+    char **items = calloc(spans.count, sizeof(*items));
+    if (spans.count && !items) {
+        free(spans.ends);
+        return false;
+    }
+    size_t start = 0;
+    for (size_t i = 0; i < spans.count; i++) {
+        size_t len = spans.ends[i] - start;
+        items[i] = malloc(len + 1);
+        if (!items[i]) {
+            while (i) free(items[--i]);
+            free(items);
+            free(spans.ends);
+            return false;
+        }
+        memcpy(items[i], text + start, len);
+        items[i][len] = 0;
+        start = spans.ends[i];
+    }
+    free(spans.ends);
+    *chunks = items;
+    *num_chunks = spans.count;
     return true;
 }
 
@@ -144,12 +164,11 @@ bool regex_tokenizer_register_special_tokens(RegexTokenizer *tok, const char **t
 }
 
 bool regex_tokenizer_train(RegexTokenizer *tok, const char *text, size_t vocab_size, bool verbose) {
-    char **chunks;
-    size_t count;
-    if (!tok || !text || vocab_size < 256 || vocab_size > 256 + MAX_MERGES ||
-        !regex_split_text(text, tok->base.pattern, &chunks, &count)) return false;
-    bool ok = tokenizer_fit(&tok->base, (const char *const *)chunks, count, vocab_size, verbose);
-    free_chunks(chunks, count);
+    if (!tok || !text || vocab_size < 256 || vocab_size > 256 + MAX_MERGES) return false;
+    Boundaries spans = {.start = text};
+    bool ok = split_boundaries(text, tok->base.pattern, &spans) &&
+              tokenizer_fit(&tok->base, text, spans.ends, spans.count, vocab_size, verbose);
+    free(spans.ends);
     return ok;
 }
 

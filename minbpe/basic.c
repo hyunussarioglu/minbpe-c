@@ -19,7 +19,7 @@ void basic_tokenizer_destroy(BasicTokenizer *tok) {
 
 bool basic_tokenizer_train(BasicTokenizer *tok, const char *text, size_t vocab_size,
                            bool verbose) {
-    return tok && text && tokenizer_fit(&tok->base, &text, 1, vocab_size, verbose);
+    return tok && text && tokenizer_fit(&tok->base, text, NULL, 1, vocab_size, verbose);
 }
 
 int *basic_tokenizer_encode(BasicTokenizer *tok, const char *text, size_t *out_len) {

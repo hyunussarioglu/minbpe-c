@@ -36,7 +36,7 @@ CPPFLAGS += -I. $(PCRE2_CFLAGS)
 LDLIBS += $(PCRE2_LDFLAGS)
 PYTHON ?= python3
 
-SOURCES = minbpe/base.c minbpe/model.c minbpe/training.c minbpe/basic.c \
+SOURCES = minbpe/base.c minbpe/encode.c minbpe/model.c minbpe/training.c minbpe/basic.c \
           minbpe/regex.c minbpe/gpt4.c
 HEADERS = $(wildcard minbpe/*.h)
 OBJECTS = $(SOURCES:.c=.o)
@@ -68,9 +68,17 @@ libminbpe.so: $(SOURCES) $(HEADERS)
 benchmark: libminbpe.so
 	$(PYTHON) benchmarks/compare.py $(BENCH_ARGS)
 
+# Linux reports peak resident memory per process in KiB.
+benchmarks/training_memory: benchmarks/training_memory.c $(OBJECTS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+benchmark-memory: benchmarks/training_memory
+	./benchmarks/training_memory basic
+	./benchmarks/training_memory regex
+
 # Clean
 clean:
-	rm -f minbpe/*.o tests/*.o *.o train test_tokenizer test_sanitize libminbpe.so
+	rm -f minbpe/*.o tests/*.o *.o train test_tokenizer test_sanitize libminbpe.so benchmarks/training_memory
 	# Only remove models produced by this repo's training binary.
 	# Keep pretrained/checked-in assets like models/gpt4.model.
 	rm -f models/basic.model models/basic.vocab
@@ -78,4 +86,4 @@ clean:
 	rm -f test_tokenizer_tmp* test_tokenizer_empty_tmp*
 
 # Phony targets
-.PHONY: all clean test sanitize benchmark
+.PHONY: all clean test sanitize benchmark benchmark-memory
