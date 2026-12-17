@@ -5,18 +5,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Positions start at 1. Slot zero terminates both lists. Single-byte
+ * chunks need no slots because they can never participate in a merge. */
+#ifdef MINBPE_WIDE_POSITIONS
+typedef size_t Position;
+#else
+typedef uint32_t Position;
+#endif
+
 /* Each byte starts in a fixed slot, in corpus order. A merge reuses the
- * left slot. The first list links live tokens within a chunk. The second
- * links all positions starting the same pair, across the entire corpus. */
-typedef struct Symbol {
+ * left slot. The match list links occurrences of a pair across chunks. */
+typedef struct {
     int id;
-    struct Symbol *prev, *next;
-    struct Symbol *prev_match, *next_match;
+    Position next;
+    Position prev_match, next_match;
 } Symbol;
 
 typedef struct Pair {
     TokenPair key;
-    Symbol *first, *last;
+    Position first, last;
     size_t count;
     size_t heap_index;
     struct Pair *next;
@@ -24,13 +31,13 @@ typedef struct Pair {
 
 /* One record per active pair, indexed by both key and priority. */
 typedef struct {
+    Symbol *symbols;
     Pair **buckets;
     Pair **heap;
     size_t size, capacity;
 } PairIndex;
 
 static bool precedes(const Pair *a, const Pair *b) {
-    /* Both positions belong to the same array, even across chunks. */
     return a->count > b->count || (a->count == b->count && a->first < b->first);
 }
 
@@ -61,7 +68,7 @@ static void repair_heap(PairIndex *index, size_t i) {
 }
 
 static size_t bucket_for(TokenPair key, size_t capacity) {
-    return (((size_t)key.first * 73856093) ^ ((size_t)key.second * 19349663)) % capacity;
+    return pair_hash(key) & (capacity - 1);
 }
 
 static bool grow_index(PairIndex *index) {
@@ -95,10 +102,11 @@ static Pair **find_pair(PairIndex *index, TokenPair key) {
 
 /* New pairs always contain the freshly minted ID, and merges run from
  * left to right. Appending therefore preserves order in every match list. */
-static bool add_edge(PairIndex *index, Symbol *s) {
-    if (!s || !s->next) return true;
+static bool add_edge(PairIndex *index, Position pos) {
+    Symbol *s = &index->symbols[pos];
+    if (!s->next) return true;
     if (index->size == index->capacity && !grow_index(index)) return false;
-    TokenPair key = {s->id, s->next->id};
+    TokenPair key = {s->id, index->symbols[s->next].id};
     Pair **link = find_pair(index, key);
     Pair *pair = *link;
     if (!pair) {
@@ -111,23 +119,24 @@ static bool add_edge(PairIndex *index, Symbol *s) {
     }
 
     s->prev_match = pair->last;
-    s->next_match = NULL;
-    if (pair->last) pair->last->next_match = s;
-    else pair->first = s;
-    pair->last = s;
+    s->next_match = 0;
+    if (pair->last) index->symbols[pair->last].next_match = pos;
+    else pair->first = pos;
+    pair->last = pos;
     pair->count++;
     repair_heap(index, pair->heap_index);
     return true;
 }
 
-static void remove_edge(PairIndex *index, Symbol *s) {
-    if (!s || !s->next) return;
-    TokenPair key = {s->id, s->next->id};
+static void remove_edge(PairIndex *index, Position pos) {
+    Symbol *s = &index->symbols[pos];
+    if (!s->next) return;
+    TokenPair key = {s->id, index->symbols[s->next].id};
     Pair **link = find_pair(index, key);
     Pair *pair = *link;
-    if (s->prev_match) s->prev_match->next_match = s->next_match;
+    if (s->prev_match) index->symbols[s->prev_match].next_match = s->next_match;
     else pair->first = s->next_match;
-    if (s->next_match) s->next_match->prev_match = s->prev_match;
+    if (s->next_match) index->symbols[s->next_match].prev_match = s->prev_match;
     else pair->last = s->prev_match;
 
     size_t i = pair->heap_index;
@@ -142,60 +151,81 @@ static void remove_edge(PairIndex *index, Symbol *s) {
     repair_heap(index, i);
 }
 
-static bool merge_occurrences(PairIndex *index, Symbol *left, int id) {
+/* Look one slot back. A one-byte token points forward to pos. A merged
+ * token stores a link back to its start in its last retired slot. At a
+ * chunk boundary this slot always contains zero, even after merges. */
+static Position previous_symbol(const Symbol *symbols, Position pos) {
+    Position link = symbols[pos - 1].next;
+    return link == pos ? pos - 1 : link;
+}
+
+static bool merge_occurrences(PairIndex *index, Position left, int id) {
+    Symbol *symbols = index->symbols;
     while (left) {
-        Symbol *right = left->next;
-        Symbol *next_match = left->next_match;
+        Position prev = previous_symbol(symbols, left);
+        Position right = symbols[left].next;
+        Position after = symbols[right].next;
+        Position next_match = symbols[left].next_match;
         /* In "aaa", both "aa" occurrences count but only the first merges. */
-        if (next_match == right) next_match = right->next_match;
+        if (next_match == right) next_match = symbols[right].next_match;
 
         /* ... P A B Q ... becomes ... P X Q ... */
-        remove_edge(index, left->prev);
+        remove_edge(index, prev);
         remove_edge(index, left);
         remove_edge(index, right);
-        left->id = id;
-        left->next = right->next;
-        if (left->next) left->next->prev = left;
-        if (!add_edge(index, left->prev) || !add_edge(index, left)) return false;
+        symbols[left].id = id;
+        symbols[left].next = after;
+        if (after) symbols[after - 1].next = left;
+        if (!add_edge(index, prev) || !add_edge(index, left)) return false;
         left = next_match;
     }
     return true;
 }
 
-bool tokenizer_train_chunks(Tokenizer *tok, const char *const *chunks, size_t num_chunks,
-                            size_t vocab_size, bool verbose) {
-    if (!tok || !tok->merges || tok->num_merges || (!chunks && num_chunks) ||
+bool tokenizer_train_chunks(Tokenizer *tok, const char *text, const size_t *ends,
+                            size_t num_chunks, size_t vocab_size, bool verbose) {
+    if (!tok || !tok->merges || tok->num_merges || !text ||
         vocab_size < 256 || vocab_size - 256 > tok->merges_capacity) return false;
     size_t target = vocab_size - 256;
     if (!target) return true;
+    if (!num_chunks) return !*text;
 
+    size_t len = strlen(text);
+    if (!ends) {
+        if (num_chunks != 1) return false;
+        ends = &len;
+    }
+    if (ends[num_chunks - 1] != len) return false;
     size_t total = 0;
     for (size_t i = 0; i < num_chunks; i++) {
-        if (!chunks[i]) return false;
-        size_t len = strlen(chunks[i]);
-        if (len > SIZE_MAX / sizeof(Symbol) - total) return false;
-        if (len > 1) total += len;
+        size_t start = i ? ends[i - 1] : 0;
+        if (ends[i] < start) return false;
+        size_t width = ends[i] - start;
+        if (width > 1) total += width;
     }
     if (!total) return true;
+    if (total > SIZE_MAX / sizeof(Symbol) - 1) return false;
+#ifndef MINBPE_WIDE_POSITIONS
+    if (total > UINT32_MAX) return false;
+#endif
 
-    Symbol *symbols = calloc(total, sizeof(*symbols));
+    Symbol *symbols = calloc(total + 1, sizeof(*symbols));
     if (!symbols) return false;
-    PairIndex index = {0};
+    PairIndex index = {.symbols = symbols};
     bool ok = false;
     size_t pos = 0;
     for (size_t i = 0; i < num_chunks; i++) {
-        size_t len = strlen(chunks[i]);
-        if (len < 2) continue;
-        Symbol *prev = NULL;
-        for (size_t j = 0; j < len; j++) {
-            Symbol *s = &symbols[pos++];
-            s->id = (unsigned char)chunks[i][j];
-            s->prev = prev;
+        size_t start = i ? ends[i - 1] : 0;
+        if (ends[i] - start < 2) continue;
+        Position prev = 0;
+        for (size_t j = start; j < ends[i]; j++) {
+            Position here = (Position)++pos;
+            symbols[here].id = (unsigned char)text[j];
             if (prev) {
-                prev->next = s;
+                symbols[prev].next = here;
                 if (!add_edge(&index, prev)) goto cleanup;
             }
-            prev = s;
+            prev = here;
         }
     }
 

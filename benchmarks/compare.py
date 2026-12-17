@@ -1,13 +1,51 @@
-"""Benchmark the bundled corpus from the repository root with make benchmark."""
+"""Run from the repository root. See make benchmark BENCH_ARGS="--suite --tiktoken".
+
+Native timings cover the C API calls via ctypes. The optional tiktoken comparison
+also measures a Python adapter with the same str and list[int] boundary as
+tiktoken. Validation and model loading are always outside the timers.
+"""
 
 import argparse
 import ctypes as C
+import json
+import random
+import sys
+from array import array
+from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
-from time import perf_counter
+from string import ascii_lowercase
+from time import perf_counter_ns
 
-RUNS = 3
+RUNS = 7
 Ptr, Bytes, Size, Ids = C.c_void_p, C.c_char_p, C.c_size_t, C.POINTER(C.c_int)
+
+
+def cases(article, suite):
+    yield "article", article
+    if not suite:
+        return
+    yield "prompt", b"Summarize this article in three sentences."
+    # Fixed synthetic samples keep comparisons stable as the repository changes.
+    code = """static int find_{i}(const int *keys, size_t n, int key) {{
+    for (size_t j = 0; j < n; ++j) {{
+        if (keys[j] == key) return (int)j;
+    }}
+    return -1;
+}}
+"""
+    yield "c-source", "".join(code.format(i=i) for i in range(1024)).encode()
+    line = "İstanbul'da yağmur yağıyor. 你好，世界！東京の朝です。안녕하세요! 👋🏽🌍 🚀\n"
+    yield "multilingual", line.encode() * 1024
+    records = ({"id": i, "path": f"/api/v1/items/{i}", "active": i % 3 != 0,
+                "tags": ["search", "nlp"]} for i in range(2048))
+    yield "jsonl", b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n"
+                            for r in records)
+    rng = random.Random(42)
+    word = "".join(rng.choices(ascii_lowercase, k=32768)).encode()
+    for size in (1024, 8192, 32768):
+        yield f"random-{size}", word[:size]
+    yield "repeated-8192", b"a" * 8192
 
 
 def bind(lib, name, result, *arguments):
@@ -16,59 +54,100 @@ def bind(lib, name, result, *arguments):
     return func
 
 
-def benchmark_gpt4(lib, data):
+def timed(function, *args):
+    start = perf_counter_ns()
+    result = function(*args)
+    return result, perf_counter_ns() - start
+
+
+@contextmanager
+def c_tokenizer(lib):
     create = bind(lib, "gpt4_tokenizer_create", Ptr)
     destroy = bind(lib, "gpt4_tokenizer_destroy", None, Ptr)
     load = bind(lib, "gpt4_tokenizer_load", C.c_bool, Ptr, Bytes, Bytes)
     encode = bind(lib, "gpt4_tokenizer_encode", Ids, Ptr, Bytes, Bytes, C.POINTER(Size))
     decode = bind(lib, "gpt4_tokenizer_decode", Ptr, Ptr, Ids, Size)
     free = bind(C.CDLL(None), "free", None, Ptr)
+
+    def run(data):
+        count = Size()
+        output = None
+        ids, enc = timed(encode, tok, data, b"none", C.byref(count))
+        try:
+            if not ids:
+                raise SystemExit("GPT-4 encode failed")
+            output, dec = timed(decode, tok, ids, count)
+            if not output:
+                raise SystemExit("GPT-4 decode failed")
+            return ids[:count.value], C.string_at(output), enc, dec
+        finally:
+            free(output)
+            free(ids)
+
+    def encode_text(text):
+        count = Size()
+        ids = encode(tok, text.encode(), b"none", C.byref(count))
+        if not ids:
+            raise SystemExit("GPT-4 encode failed")
+        try:
+            return ids[:count.value]
+        finally:
+            free(ids)
+
+    def decode_list(ids):
+        values = array("i", ids)
+        buffer = (C.c_int * len(values)).from_buffer(values)
+        output = decode(tok, buffer, len(values))
+        if not output:
+            raise SystemExit("GPT-4 decode failed")
+        try:
+            return C.string_at(output).decode()
+        finally:
+            free(output)
+
     tok = create()
-    enc, dec = [], []
-    tokens = None
     try:
         if not tok or not load(tok, b"models/gpt4.model", b"models/gpt4.byteshuffle"):
             raise SystemExit("Failed to load GPT-4 tokenizer")
-        for _ in range(RUNS):
-            count = Size()
-            output = None
-            start = perf_counter()
-            ids = encode(tok, data, b"none", C.byref(count))
-            enc.append(perf_counter() - start)
-            try:
-                if not ids:
-                    raise SystemExit("GPT-4 encode failed")
-                start = perf_counter()
-                output = decode(tok, ids, count)
-                dec.append(perf_counter() - start)
-                if not output or C.string_at(output) != data:
-                    raise SystemExit("GPT-4 round trip failed")
-                current = ids[:count.value]
-                if tokens is not None and tokens != current:
-                    raise SystemExit("GPT-4 token IDs changed between runs")
-                tokens = current
-            finally:
-                free(output)
-                free(ids)
+        yield run, python_calls(encode_text, decode_list)
     finally:
         destroy(tok)
-    print(f"minbpe-c ({len(tokens):,} tokens)  encode {median(enc):.6f}s  decode {median(dec):.6f}s")
-    return tokens
 
 
-def benchmark_reference(data, expected):
+def python_calls(encode, decode):
+    def run(data):
+        ids, enc = timed(encode, data.decode("utf-8"))
+        text, dec = timed(decode, ids)
+        return ids, text.encode(), enc, dec
+
+    return run
+
+
+def reference_tokenizer():
     import tiktoken
 
     tokenizer = tiktoken.get_encoding("cl100k_base")
-    text = data.decode("utf-8")
-    times = []
-    for _ in range(RUNS):
-        start = perf_counter()
-        ids = tokenizer.encode_ordinary(text)
-        times.append(perf_counter() - start)
-        if ids != expected:
-            raise SystemExit("Token IDs differ from tiktoken cl100k_base")
-    print(f"tiktoken cl100k_base     encode {median(times):.6f}s  all token IDs match")
+    return python_calls(tokenizer.encode_ordinary, tokenizer.decode)
+
+
+def measure(case, data, engine, run, expected=None):
+    enc, dec = [], []
+    for i in range(RUNS + 1):
+        ids, output, enc_ns, dec_ns = run(data)
+        if output != data:
+            raise SystemExit(f"{case} {engine} round trip failed")
+        if expected is None:
+            expected = ids
+        elif ids != expected:
+            raise SystemExit(f"{case} {engine} token IDs differ from minbpe-c")
+        if i:  # Validate the warm-up too, but exclude it from both medians.
+            enc.append(enc_ns)
+            dec.append(dec_ns)
+    enc_ms, dec_ms = median(enc) / 1e6, median(dec) / 1e6
+    print(case, engine, len(data), len(ids), f"{enc_ms:.6f}", f"{dec_ms:.6f}",
+          f"{len(data) / (enc_ms * 1000):.3f}", f"{len(data) / (dec_ms * 1000):.3f}",
+          sep="\t")
+    return expected
 
 
 def benchmark_training(lib, data, kind):
@@ -80,33 +159,44 @@ def benchmark_training(lib, data, kind):
     result = C.c_bool if hasattr(lib, "tokenizer_train_chunks") else None
     train = bind(lib, prefix + "train", result, Ptr, Bytes, Size, C.c_bool)
     times = []
-    for _ in range(RUNS):
+    for _ in range(RUNS + 1):
         tok = create(None) if kind == "regex" else create()
         if not tok:
             raise SystemExit(f"Failed to create {kind} tokenizer")
         try:
-            start = perf_counter()
-            ok = train(tok, data, 512, False)
-            times.append(perf_counter() - start)
+            ok, elapsed = timed(train, tok, data, 512, False)
             if ok is False:
                 raise SystemExit(f"{kind} training failed")
+            times.append(elapsed)
         finally:
             destroy(tok)
-    print(f"{kind} training (512 tokens)  {median(times):.6f}s")
+    print(f"{kind} article training (512 tokens)  {median(times[1:]) / 1e6:.6f} ms",
+          file=sys.stderr)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", default="./libminbpe.so", help="path to a minbpe shared library")
-    parser.add_argument("--tiktoken", action="store_true", help="compare against Python tiktoken")
+    parser.add_argument("--suite", action="store_true", help="include code, JSON, languages and long runs")
+    parser.add_argument("--tiktoken", action="store_true", help="check every ID against cl100k_base")
     parser.add_argument("--train", action="store_true", help="also time Basic and Regex training")
     options = parser.parse_args()
     library = C.CDLL(str(Path(options.library).resolve()))
     corpus = Path("tests/taylorswift.txt").read_bytes()
-    print(f"{options.library}, {len(corpus):,} bytes, median of {RUNS} runs excluding model load")
-    actual = benchmark_gpt4(library, corpus)
-    if options.tiktoken:
-        benchmark_reference(corpus, actual)
+    reference = reference_tokenizer() if options.tiktoken else None
+    print(f"{options.library}, one warm-up then median of {RUNS} runs excluding model load",
+          file=sys.stderr)
+    print("case\tengine\tbytes\ttokens\tencode_ms\tdecode_ms\tencode_MB_s\tdecode_MB_s")
+    token_count = 0
+    with c_tokenizer(library) as (native, adapted):
+        for name, data in cases(corpus, options.suite):
+            actual = measure(name, data, "minbpe-c", native)
+            token_count += len(actual)
+            if reference:
+                measure(name, data, "minbpe-c-python", adapted, actual)
+                measure(name, data, "tiktoken", reference, actual)
+    if reference:
+        print(f"All {token_count:,} token IDs per pass match cl100k_base.", file=sys.stderr)
     if options.train:
         for name in ("basic", "regex"):
             benchmark_training(library, corpus, name)
