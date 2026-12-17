@@ -5,6 +5,9 @@
 #include "regex.h"
 
 /* Helpers shared by training, loading and the concrete tokenizers. */
+bool tokenizer_save_new(Tokenizer *tok, const char *file_prefix);
+bool cl100k_specials_present(Tokenizer *base);
+bool cl100k_load_shuffle(Tokenizer *base, const char *path, int shuffle[256], int inverse[256]);
 void tokenizer_swap(Tokenizer *a, Tokenizer *b);
 bool tokenizer_train_chunks(Tokenizer *tok, const char *text, const size_t *ends,
                             size_t num_chunks, size_t vocab_size, bool verbose);
@@ -36,7 +39,8 @@ static inline size_t pair_slot(const MergeEntry *merges, const int *index, size_
 size_t encode_chunk(const Tokenizer *tok, const uint8_t *bytes, size_t n,
                     const int *shuffle, int *ids);
 int *allocate_ids(size_t len);
-char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse);
+char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse,
+                 size_t *out_len);
 int *regex_encode(RegexTokenizer *tok, const char *text, const char *allowed_special,
                   const int *shuffle, size_t *out_len);
 

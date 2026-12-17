@@ -371,7 +371,8 @@ int *allocate_ids(size_t len) {
     return malloc((len ? len : 1) * sizeof(int));
 }
 
-char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse) {
+char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse,
+                 size_t *out_len) {
     if (!tok || (n && !ids)) return NULL;
     size_t len = 0;
     for (size_t i = 0; i < n; i++) {
@@ -394,5 +395,6 @@ char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse) {
         }
     }
     out[pos] = '\0';
+    if (out_len) *out_len = pos;
     return out;
 }

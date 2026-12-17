@@ -1,0 +1,33 @@
+# Changelog
+
+## 1.0.0
+
+First versioned release of minbpe-c. The [release checklist](RELEASING.md)
+describes how to validate the source archive and publish the tag.
+
+### Command line and library
+
+- Train Basic and Regex tokenizers, encode text and decode IDs with
+  `minbpe`. Read from a file or a pipe and select the bundled `cl100k_base`
+  model or a saved tokenizer.
+- Build a static C99 library and install the CLI, public headers, model
+  data, license and documentation under a configurable prefix.
+- Inspect the BPE algorithm and its tie-breaking rules in
+  [ALGORITHM.md](ALGORITHM.md).
+
+### Correctness and performance
+
+- Validate model files, byte permutations and special-token IDs. A failed
+  load or training attempt preserves the previously usable model.
+- Update pair counts incrementally during training and use a priority queue
+  for long chunks with sparse merges. See the [benchmarks](README.md#benchmarks)
+  for measured throughput, peak training memory and comparisons with tiktoken.
+- Test the C API, CLI, sanitizer builds, source archive and installed library.
+
+### Compatibility
+
+The model header remains `minbpe v1`. Existing valid models use the same
+merge order and ID assignments. Rebuild applications using pre-release
+headers. Training, registration, loading and saving return success flags for
+the supported operations. Check these results before using the tokenizer.
+The installed library is static and applications must also link PCRE2.

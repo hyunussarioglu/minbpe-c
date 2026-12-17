@@ -35,6 +35,9 @@ endif
 CPPFLAGS += -I. $(PCRE2_CFLAGS)
 LDLIBS += $(PCRE2_LDFLAGS)
 PYTHON ?= python3
+PREFIX ?= /usr/local
+VERSION := $(shell awk -F'"' '/^\#define MINBPE_VERSION / {print $$2}' minbpe/version.h)
+DIST = minbpe-c-$(VERSION)
 
 SOURCES = minbpe/base.c minbpe/encode.c minbpe/model.c minbpe/training.c minbpe/basic.c \
           minbpe/regex.c minbpe/gpt4.c
@@ -43,7 +46,20 @@ OBJECTS = $(SOURCES:.c=.o)
 TEST_SRC = tests/test_tokenizer.c
 SANITIZERS = -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
 
-all: train
+PUBLIC_HEADERS = $(filter-out minbpe/internal.h,$(HEADERS))
+MODEL_FILES = models/gpt4.model models/gpt4.byteshuffle
+DOCS = README.md ALGORITHM.md CHANGELOG.md RELEASING.md LICENSE THIRD_PARTY_NOTICES.md
+
+all: bin/minbpe train
+
+libminbpe.a: $(OBJECTS)
+	$(AR) rcs $@ $^
+
+bin:
+	mkdir -p $@
+
+bin/minbpe: cli.o libminbpe.a | bin
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 train: $(OBJECTS) train.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -54,13 +70,16 @@ test_tokenizer: $(OBJECTS) $(TEST_SRC:.c=.o)
 %.o: %.c $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-test: test_tokenizer
+test: test_tokenizer bin/minbpe
 	./test_tokenizer
+	sh tests/test_cli.sh ./bin/minbpe
 
 # Keep instrumented and normal objects separate.
-sanitize: $(SOURCES) $(HEADERS) $(TEST_SRC)
+sanitize: $(SOURCES) $(HEADERS) $(TEST_SRC) cli.c | bin
 	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -g $(SANITIZERS) $(LDFLAGS) -o test_sanitize $(SOURCES) $(TEST_SRC) $(LDLIBS)
 	ASAN_OPTIONS=detect_leaks=1 ./test_sanitize
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O1 -g $(SANITIZERS) $(LDFLAGS) -o bin/minbpe-sanitize $(SOURCES) cli.c $(LDLIBS)
+	ASAN_OPTIONS=detect_leaks=1 sh tests/test_cli.sh ./bin/minbpe-sanitize
 
 libminbpe.so: $(SOURCES) $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ $(SOURCES) $(LDLIBS)
@@ -76,8 +95,28 @@ benchmark-memory: benchmarks/training_memory
 	./benchmarks/training_memory basic
 	./benchmarks/training_memory regex
 
+install: bin/minbpe libminbpe.a
+	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/include/minbpe" "$(DESTDIR)$(PREFIX)/lib"
+	install -d "$(DESTDIR)$(PREFIX)/share/minbpe" "$(DESTDIR)$(PREFIX)/share/doc/minbpe-c"
+	install -m 755 bin/minbpe "$(DESTDIR)$(PREFIX)/bin/"
+	install -m 644 libminbpe.a "$(DESTDIR)$(PREFIX)/lib/"
+	install -m 644 $(PUBLIC_HEADERS) "$(DESTDIR)$(PREFIX)/include/minbpe/"
+	install -m 644 $(MODEL_FILES) "$(DESTDIR)$(PREFIX)/share/minbpe/"
+	install -m 644 $(DOCS) "$(DESTDIR)$(PREFIX)/share/doc/minbpe-c/"
+
+# Package exactly the reviewed commit, excluding build and training outputs.
+dist:
+	git diff --quiet HEAD -- || { echo "Commit tracked changes before packaging." >&2; exit 1; }
+	mkdir -p dist
+	git archive --format=tar.gz --prefix=$(DIST)/ -o dist/$(DIST).tar.gz HEAD
+	cd dist && sha256sum $(DIST).tar.gz > $(DIST).tar.gz.sha256
+
+distcheck: dist
+	MAKE="$(MAKE)" CC="$(CC)" sh tests/test_dist.sh "$(VERSION)"
+
 # Clean
 clean:
+	rm -f bin/minbpe bin/minbpe.exe bin/minbpe-sanitize bin/minbpe-sanitize.exe libminbpe.a
 	rm -f minbpe/*.o tests/*.o *.o train test_tokenizer test_sanitize libminbpe.so benchmarks/training_memory
 	# Only remove models produced by this repo's training binary.
 	# Keep pretrained/checked-in assets like models/gpt4.model.
@@ -86,4 +125,4 @@ clean:
 	rm -f test_tokenizer_tmp* test_tokenizer_empty_tmp*
 
 # Phony targets
-.PHONY: all clean test sanitize benchmark benchmark-memory
+.PHONY: all clean test sanitize benchmark benchmark-memory install dist distcheck

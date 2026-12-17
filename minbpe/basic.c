@@ -33,5 +33,5 @@ int *basic_tokenizer_encode(BasicTokenizer *tok, const char *text, size_t *out_l
 }
 
 char *basic_tokenizer_decode(BasicTokenizer *tok, const int *ids, size_t n) {
-    return tok ? decode_ids(&tok->base, ids, n, NULL) : NULL;
+    return tok ? decode_ids(&tok->base, ids, n, NULL, NULL) : NULL;
 }

@@ -210,33 +210,23 @@ int test_encode_decode_identity_gpt4(void) {
     return TEST_PASSED;
 }
 
-// reference test to add more tests in the future
 int test_wikipedia_example_basic(void) {
-    /*
-    Quick unit test, following along the Wikipedia example:
-    https://en.wikipedia.org/wiki/Byte_pair_encoding
-
-    According to Wikipedia, running bpe on the input string:
-    "aaabdaaabac"
-
-    for 3 merges will result in string:
-    "XdXac"
-
-    where:
-    X=ZY
-    Y=ab
-    Z=aa
-
-    Keep in mind that for us a=97, b=98, c=99, d=100 (ASCII values)
-    so Z will be 256, Y will be 257, X will be 258.
-
-    So we expect the output list of ids to be [258, 100, 258, 97, 99]
-    */
+    /* https://en.wikipedia.org/wiki/Byte_pair_encoding
+     * First occurrence breaks the second-round tie in favor of (aa, a).
+     * See ALGORITHM.md for all three rounds. */
     BasicTokenizer* tokenizer = basic_tokenizer_create();
     ASSERT(tokenizer != NULL, "Failed to create BasicTokenizer");
 
     const char* text = "aaabdaaabac";
     ASSERT(basic_tokenizer_train(tokenizer, text, 256 + 3, false), "Basic training failed");
+
+    TokenPair pairs[] = {{97, 97}, {256, 97}, {257, 98}};
+    ASSERT(tokenizer->base.num_merges == ARRAY_SIZE(pairs), "Expected three merges");
+    for (size_t i = 0; i < ARRAY_SIZE(pairs); i++) {
+        TokenPair actual = tokenizer->base.merges[i].pair;
+        ASSERT(actual.first == pairs[i].first && actual.second == pairs[i].second,
+               "Unexpected merge in Wikipedia example");
+    }
 
     size_t ids_len;
     int* ids = basic_tokenizer_encode(tokenizer, text, &ids_len);

@@ -270,5 +270,5 @@ int *regex_tokenizer_encode_with_specials(RegexTokenizer *tok, const char *text,
 }
 
 char *regex_tokenizer_decode(RegexTokenizer *tok, const int *ids, size_t n) {
-    return tok ? decode_ids(&tok->base, ids, n, NULL) : NULL;
+    return tok ? decode_ids(&tok->base, ids, n, NULL, NULL) : NULL;
 }

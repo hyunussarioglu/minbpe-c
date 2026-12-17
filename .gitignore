@@ -10,3 +10,9 @@
 /test_tokenizer_tmp*
 /test_tokenizer_empty_tmp*
 /benchmarks/training_memory
+/bin/minbpe
+/bin/minbpe.exe
+/bin/minbpe-sanitize
+/bin/minbpe-sanitize.exe
+/libminbpe.a
+/dist/

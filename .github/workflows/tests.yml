@@ -25,3 +25,6 @@ jobs:
       - name: Exercise the offline benchmarks
         if: matrix.compiler == 'gcc'
         run: make -B benchmark benchmark-memory BENCH_ARGS="--suite --train"
+      - name: Test source archive and staged install
+        if: matrix.compiler == 'gcc'
+        run: make distcheck

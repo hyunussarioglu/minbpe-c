@@ -7,6 +7,7 @@
 #ifndef MINBPE_BASE_H
 #define MINBPE_BASE_H
 
+#include "version.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
