@@ -1,0 +1,136 @@
+#!/bin/sh
+set -eu
+
+root=$PWD
+case "$1" in
+    /*) cli=$1 ;;
+    *)  cli=$root/$1 ;;
+esac
+export MINBPE_MODEL_DIR="$root/models"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/minbpe-cli.XXXXXXXX")
+trap 'cd "$root" && rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+cd "$tmp"
+
+fail() { echo "CLI test failed: $*" >&2; exit 1; }
+
+expect_line() {
+    printf '%s\n' "$1" >expected
+    shift
+    "$cli" "$@" >actual
+    cmp expected actual || fail "unexpected output from $*"
+}
+
+reject() {
+    status=0
+    "$cli" "$@" </dev/null >actual 2>errors || status=$?
+    # Crashes and sanitizer failures must not count as clean input rejection.
+    if [ "$status" -eq 0 ] || [ "$status" -ge 126 ] || [ ! -s errors ] ||
+       grep -Eq 'Sanitizer|runtime error:' errors; then
+        cat errors >&2
+        fail "expected a diagnostic and failure from $* (status $status)"
+    fi
+}
+
+version=$(awk -F'"' '/^#define MINBPE_VERSION / {print $2}' "$root/minbpe/version.h")
+expect_line "minbpe $version" --version
+"$cli" --help >help
+test -s help || fail "missing help"
+for command in train encode decode; do
+    "$cli" "$command" --help >help
+    test -s help || fail "missing $command help"
+done
+
+printf 'aaabdaaabac' >corpus
+printf '258\t100\n258 97 99\n' >ids
+for type in basic regex; do
+    "$cli" train --type "$type" --input corpus --vocab-size 259 --output "$type"
+    test -s "$type.model" && test -s "$type.vocab" || fail "missing $type outputs"
+    expect_line '258 100 258 97 99' encode --model "$type.model" --input corpus
+    "$cli" decode --model "$type.model" --input ids >decoded
+    cmp corpus decoded
+done
+test -z "$(sed -n '2p' basic.model)" || fail "unexpected Basic regex pattern"
+test -n "$(sed -n '2p' regex.model)" || fail "missing Regex pattern"
+
+# Default training uses stdin, the regex tokenizer and a 512-token vocabulary.
+"$cli" train <"$root/tests/taylorswift.txt"
+test "$(wc -l <tokenizer.vocab)" -eq 512 || fail "wrong default vocabulary size"
+cp tokenizer.model saved.model
+cp tokenizer.vocab saved.vocab
+reject train --input corpus
+cmp saved.model tokenizer.model
+cmp saved.vocab tokenizer.vocab
+"$cli" train --force --vocab-size 259 --input - <corpus
+cmp regex.model tokenizer.model
+cmp regex.vocab tokenizer.vocab
+cp corpus protected.vocab
+reject train --input corpus --output protected
+cmp corpus protected.vocab
+test ! -e protected.model || fail "partial output on overwrite refusal"
+
+cp corpus existing.model
+reject train --input corpus --output existing
+cmp corpus existing.model
+test ! -e existing.vocab || fail "partial vocabulary on overwrite refusal"
+
+# Loading by path must preserve the byte permutation and reject incomplete assets.
+cp "$root/models/gpt4.model" copied.model
+reject encode --model copied.model hello
+cp "$root/models/gpt4.byteshuffle" copied.byteshuffle
+expect_line '15339 1917' encode --model copied.model 'hello world'
+"$cli" decode --model copied.model 15339 1917 >decoded
+printf 'hello world' >expected
+cmp expected decoded
+sed '$d' "$root/models/gpt4.model" >copied.model
+reject encode --model copied.model hello
+printf 'minbpe v1\n\n1\n<x> 300\n' >special.model
+expect_line '300' encode --model special.model --allowed-special all '<x>'
+reject encode --model special.model --allowed-special none_raise '<x>'
+
+# Exact byte comparisons also catch extra newlines and truncated NULs.
+printf '\000A\000' >expected
+"$cli" decode --model basic.model 0 65 0 >decoded
+cmp expected decoded
+expect_line '' encode </dev/null
+"$cli" decode </dev/null >decoded
+test ! -s decoded || fail "nonempty decoding of empty input"
+expect_line '313 8823' encode -- --help
+expect_line '27 91 8862 728 428 91 29' encode '<|endoftext|>'
+expect_line '15339 100257 3574 244 98220' encode --allowed-special all 'hello<|endoftext|>世界'
+printf 'Merhaba dünya 👋\n<|endoftext|>世界\n' >text
+# POSIX pipelines report only the final status, so check the encoder too.
+{ "$cli" encode --model gpt4 --allowed-special all <text && touch encoded; } |
+    "$cli" decode --input - >decoded
+test -f encoded || fail "encoder failed in pipeline"
+cmp text decoded
+
+# Exercise multiple reads from a non-seekable input.
+cat "$root/tests/taylorswift.txt" | "$cli" encode >large.ids
+"$cli" decode <large.ids >decoded
+cmp "$root/tests/taylorswift.txt" decoded
+reject encode --allowed-special none_raise '<|endoftext|>'
+reject encode --allowed-special invalid hello
+reject encode --model missing.model hello
+printf 'zero\000byte' >binary
+reject encode --input binary
+reject train --input binary --output bad
+reject decode --input binary
+reject encode --input corpus extra
+reject decode --input ids 1
+reject encode --model
+reject train --vocab-size 131073 --output bad
+reject encode --unknown
+reject decode 42x
+reject decode -- -1
+reject decode 999999999999999999999
+reject decode --model basic.model 259
+reject train --type invalid --input corpus --output bad
+reject train --vocab-size 255 --input corpus --output bad
+reject train --vocab-size 259x --input corpus --output bad
+test ! -e bad.model && test ! -e bad.vocab || fail "invalid training wrote files"
+export MINBPE_MODEL_DIR="$PWD/missing"
+reject encode hello
+reject decode 15339
+
+echo "CLI tests passed"

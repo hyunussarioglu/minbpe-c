@@ -1,17 +1,73 @@
-## minbpe-c
+# minbpe-c
 
-Minimal, clean **C implementation** of the (byte‑level) Byte Pair Encoding (BPE) algorithm commonly used in LLM tokenization. This project ports the ideas from [`karpathy/minbpe`](https://github.com/karpathy/minbpe) to C, with an emphasis on simple, hackable code.
+A C99 library and command-line tool for byte-level byte pair encoding (BPE),
+based on [Andrej Karpathy's minbpe](https://github.com/karpathy/minbpe).
+Train a tokenizer on your own text or use the bundled `cl100k_base` model
+offline.
 
-The algorithm is "byte‑level" because it runs on UTF‑8 bytes. It follows the same approach popularized in the GPT‑2 paper and code release from OpenAI, and the original BPE‑for‑NLP work of [Sennrich et al. 2015](https://arxiv.org/abs/1508.07909). Modern LLMs (GPT, Llama, Mistral, …) all train their tokenizers with variants of this algorithm.
+[How BPE works](ALGORITHM.md) · [Benchmarks against tiktoken](#benchmarks) ·
+[Changelog](CHANGELOG.md) · [Release checklist](RELEASING.md)
 
-There are three tokenizers in this repository. Each one supports the usual tokenizer operations:
+## Quick start
 
-- **Train** a vocabulary + merge table from text (except the pretrained GPT‑4 tokenizer, which is load‑only).
-- **Encode** text into token IDs.
-- **Decode** token IDs back to text.
-- **Save / load** models in a simple text format (`.model` / `.vocab`) where applicable.
+Install a C99 compiler, Make and the [PCRE2 development package](#dependencies).
+From the repository root, build the CLI and try the bundled model.
 
-[See benchmarks against tiktoken and training memory measurements.](#benchmarks)
+```sh
+make
+./bin/minbpe --version                 # minbpe 1.0.0
+./bin/minbpe encode 'hello world'       # 15339 1917
+./bin/minbpe decode 15339 1917          # hello world
+```
+
+To reproduce the [three-merge example](ALGORITHM.md#three-merges-by-hand),
+train a Basic model and use it for both sides of a pipeline.
+
+```sh
+printf 'aaabdaaabac' | ./bin/minbpe train --type basic --vocab-size 259 --output tiny
+./bin/minbpe encode --model tiny.model 'aaabdaaabac'  # 258 100 258 97 99
+./bin/minbpe encode --model tiny.model 'aaabdaaabac' | ./bin/minbpe decode --model tiny.model
+```
+
+## Command line
+
+Run `./bin/minbpe --help` for syntax. Put options before positional arguments.
+All three commands read standard input when you omit the input or pass
+`--input -`. Use `--input FILE` to read a file, including its final newline.
+
+| Command | Options and defaults | Result |
+| --- | --- | --- |
+| `train` | `--type regex` or `--type basic`, `--vocab-size 512`, `--output tokenizer` | Writes `tokenizer.model` and a readable `tokenizer.vocab`. Use `--force` to replace existing files. |
+| `encode` | `--model gpt4` or a model path, `--allowed-special none`, optional quoted text | Prints space-separated decimal IDs on one line. Use `--` before text starting with a dash. |
+| `decode` | `--model gpt4` or a model path, optional list of decimal IDs | Reads whitespace-separated IDs and writes the exact bytes, including any NULs, with no added newline. |
+
+Training accepts a target of 256 to 131,072 tokens and stops early if no
+pairs remain. The default Regex tokenizer respects word, number, punctuation
+and whitespace boundaries. Basic can merge across those boundaries.
+
+For registered special tokens, `none` encodes their spelling as ordinary
+text, `none_raise` fails on a match and `all` emits their reserved IDs.
+
+```sh
+./bin/minbpe encode --allowed-special all 'hello<|endoftext|>'  # 15339 100257
+./bin/minbpe train --input tests/taylorswift.txt --output lyrics
+./bin/minbpe encode --model lyrics.model --input tests/taylorswift.txt > ids.txt
+./bin/minbpe decode --model lyrics.model --input ids.txt > restored.txt
+cmp tests/taylorswift.txt restored.txt
+```
+
+The CLI buffers input in memory. Input cannot contain a NUL byte. Regex and
+GPT-4 require valid UTF-8. Diagnostics go to standard error. Exit status is
+zero on success, 2 for invalid arguments and 1 for processing failures.
+
+The `gpt4` alias uses `gpt4.model` and `gpt4.byteshuffle` under the install
+prefix's `share/minbpe/` or the checkout's `models/` directory. Set
+`MINBPE_MODEL_DIR` to point to another directory containing both files.
+For an explicit path such as `--model models/gpt4.model`, the CLI recognizes
+the five standard `cl100k_base` special tokens and loads the matching
+`.byteshuffle` file beside the model.
+
+## Library
 
 ### Files and structure
 
@@ -37,7 +93,7 @@ There are three tokenizers in this repository. Each one supports the usual token
 - **`minbpe/regex.{c,h}`**  
   Implements **`RegexTokenizer`**, mirroring the Python `RegexTokenizer` from `karpathy/minbpe`:
   - uses a GPT‑4‑style regex pattern (via PCRE2) to split text into chunks (letters, digits, punctuation, whitespace, …) before BPE
-  - trains merges across all chunks
+  - pools pair counts over all chunks and merges within each chunk
   - supports **special tokens** registered with explicit IDs
   - exposes `allowed_special` modes (`"none"`, `"none_raise"`, `"all"`) during encoding
 
@@ -63,19 +119,19 @@ There are three tokenizers in this repository. Each one supports the usual token
 
 ### Dependencies
 
-- **C compiler**: any C99 compiler (tested with `gcc`).
+- **C compiler**: GCC or Clang with C99 support and GNU Make.
 - **PCRE2**: `libpcre2-8` for the regex‑based tokenizer.
 
 On Ubuntu / Debian:
 
 ```bash
-sudo apt-get install libpcre2-dev
+sudo apt-get install build-essential pkg-config libpcre2-dev
 ```
 
 On macOS (Homebrew):
 
 ```bash
-brew install pcre2
+brew install pkg-config pcre2
 ```
 
 On MSYS2 / MinGW (Windows), the `Makefile` assumes the standard layout:
@@ -88,23 +144,39 @@ The `Makefile` will try to discover PCRE2 flags via `pkg-config` on POSIX system
 
 ---
 
-### Building
+### Building and installing
 
-From the project root:
-
-```bash
-make           # builds the 'train' binary
-make test      # builds and runs the test suite
-make sanitize  # runs the tests with ASan, UBSan and leak detection on Linux
-make clean     # removes objects, binaries, and training outputs
+```sh
+make           # build bin/minbpe, libminbpe.a and the train demo
+make test      # run the C and CLI suites
+make sanitize  # run both suites with ASan, UBSan and leak detection on Linux
+make clean     # remove build products and the demo's basic and regex models
 ```
 
-On success you will have:
+To install under a user prefix on Linux or macOS, run the following after
+building.
 
-- `train` – training demo
-- `test_tokenizer` – test runner
+```sh
+make install PREFIX="$HOME/.local"
+"$HOME/.local/bin/minbpe" encode 'hello world'
+```
 
----
+The default prefix is `/usr/local`. Packagers can stage the installation
+with `make install DESTDIR="$PWD/stage" PREFIX=/usr`. The install includes
+the CLI, `lib/libminbpe.a`, public headers under `include/minbpe`, both model
+files in `share/minbpe` and documentation in `share/doc/minbpe-c`.
+
+To compile a C example below, save it as `example.c` and link it with the
+static library and PCRE2. Adjust the prefix to match your installation.
+
+```sh
+prefix="$HOME/.local"
+cc -std=c99 -I"$prefix/include" example.c -L"$prefix/lib" -lminbpe -lpcre2-8 -lm -o example
+```
+
+Run `make distcheck` in a clean Git checkout on Linux to build and test the
+versioned source archive, its SHA-256 checksum and a staged installation.
+See [RELEASING.md](RELEASING.md) for the release procedure.
 
 ### API and error handling
 
@@ -130,7 +202,7 @@ This writes:
 - `models/basic.model`, `models/basic.vocab`
 - `models/regex.model`, `models/regex.vocab`
 
-> **Data note**: The original Python repo uses the Wikipedia article on Taylor Swift. If you publish this repository, prefer a **public domain** text (e.g. Project Gutenberg) or document how to fetch the data locally, rather than committing copyrighted text.
+See [third-party notices](THIRD_PARTY_NOTICES.md) for the source and license of the test corpus.
 
 ---
 
@@ -362,7 +434,7 @@ The v1 format stores one pattern or special token per line. Use escaped line bre
 
 ### Tests
 
-The tests are written in C (no external test framework) and live in `tests/`.
+The C tests and POSIX shell integration tests live in the [tests directory](tests/).
 
 They cover:
 
@@ -372,6 +444,7 @@ They cover:
 - **Save/load invariants** with and without special tokens.
 - Exact GPT-4 reference IDs, mixed special tokens and Unicode whitespace.
 - Empty inputs, repeated training, overlapping merges, custom regex gaps and failed model loads.
+- CLI pipelines, byte-exact decoding, model selection, invalid arguments and overwrite protection.
 
 Run `make test` for a normal build or `make sanitize` with GCC or Clang on Linux.
 
@@ -483,20 +556,8 @@ This project is intentionally small and mirrors the structure of [`karpathy/minb
 
 ---
 
-### Status and TODOs
+### License and data
 
-This is an educational / experimental C port meant to be **small, readable, and hackable**, not a fully optimized production tokenizer.
-
-Some possible future directions:
-
-- Explore streaming training for corpora that exceed available memory.
-- **CLI tooling**: command‑line interface for training / encoding / decoding files.
-- **Additional pretrained tokenizers**: GPT‑2/3/3.5, Llama sentencepiece‑style tokenizers, etc.
-
-Contributions, issues, and suggestions are welcome.
-
----
-
-### License
-
-MIT (same spirit as the original `minbpe`; see the license in [`karpathy/minbpe`](https://github.com/karpathy/minbpe) and adapt as needed for this port).
+The original minbpe-c code is distributed under the [MIT License](LICENSE).
+See [third-party notices](THIRD_PARTY_NOTICES.md) for upstream software licenses,
+the pretrained model source and Wikipedia text attribution.

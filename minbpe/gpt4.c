@@ -41,13 +41,12 @@ static bool read_shuffle(FILE *file, int shuffle[256], int inverse[256]) {
     return ch == EOF && !ferror(file);
 }
 
-static bool cl100k_metadata_valid(Tokenizer *base) {
+bool cl100k_specials_present(Tokenizer *base) {
     static const SpecialToken expected[] = {
         {"<|endoftext|>", 100257}, {"<|fim_prefix|>", 100258},
         {"<|fim_middle|>", 100259}, {"<|fim_suffix|>", 100260},
         {"<|endofprompt|>", 100276}
     };
-    if (base->num_merges != 100000 || !base->pattern[0]) return false;
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
         const VocabEntry *entry = vocab_find_by_idx(base, expected[i].idx);
         if (!entry || entry->length != strlen(expected[i].token) ||
@@ -56,18 +55,23 @@ static bool cl100k_metadata_valid(Tokenizer *base) {
     return true;
 }
 
+/* The v1 format has no merge count. Validate cl100k_base before using
+ * the byte permutation, including when the CLI detects it by its specials. */
+bool cl100k_load_shuffle(Tokenizer *base, const char *path, int shuffle[256], int inverse[256]) {
+    if (base->num_merges != 100000 || !base->pattern[0] || !cl100k_specials_present(base))
+        return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    bool ok = read_shuffle(file, shuffle, inverse);
+    return fclose(file) == 0 && ok;
+}
+
 bool gpt4_tokenizer_load(GPT4Tokenizer *tok, const char *model_file, const char *shuffle_file) {
     if (!tok || !model_file || !shuffle_file) return false;
-    FILE *file = fopen(shuffle_file, "rb");
-    if (!file) return false;
-    int shuffle[256], inverse[256];
-    bool ok = read_shuffle(file, shuffle, inverse);
-    if (fclose(file) != 0 || !ok) return false;
-
-    /* The v1 format has no merge count, so check cl100k_base completeness here. */
     Tokenizer next = {0};
     if (!tokenizer_load(&next, model_file)) return false;
-    if (!cl100k_metadata_valid(&next)) {
+    int shuffle[256], inverse[256];
+    if (!cl100k_load_shuffle(&next, shuffle_file, shuffle, inverse)) {
         tokenizer_clear(&next);
         return false;
     }
@@ -103,5 +107,5 @@ int *gpt4_tokenizer_encode(GPT4Tokenizer *tok, const char *text, const char *all
 
 char *gpt4_tokenizer_decode(GPT4Tokenizer *tok, const int *ids, size_t n) {
     if (!tok || !tok->regex.base.num_merges) return NULL;
-    return decode_ids(&tok->regex.base, ids, n, tok->inverse_byte_shuffle);
+    return decode_ids(&tok->regex.base, ids, n, tok->inverse_byte_shuffle, NULL);
 }

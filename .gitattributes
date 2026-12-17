@@ -1,0 +1,7 @@
+# Preserve model bytes and benchmark text on checkouts with autocrlf.
+models/gpt4.* text eol=lf
+tests/taylorswift.txt text eol=lf
+tests/*.sh text eol=lf
+
+# README.md is stored with CRLF line endings.
+README.md whitespace=cr-at-eol

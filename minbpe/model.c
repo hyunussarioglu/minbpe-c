@@ -1,5 +1,13 @@
 /* The v1 model stores token IDs implicitly in merge order, starting at 256. */
+#define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <errno.h>
 #include <limits.h>
@@ -137,24 +145,45 @@ static bool write_vocab(FILE *file, const Tokenizer *tok) {
     return ok;
 }
 
-static bool write_file(const Tokenizer *tok, const char *prefix, const char *suffix,
-                       bool (*write_contents)(FILE *, const Tokenizer *)) {
+static char *output_path(const char *prefix, const char *suffix) {
     size_t length = strlen(prefix);
     size_t extra = strlen(suffix) + 1;
-    if (length > SIZE_MAX - extra) return false;
+    if (length > SIZE_MAX - extra) return NULL;
     char *path = malloc(length + extra);
-    if (!path) return false;
+    if (!path) return NULL;
     memcpy(path, prefix, length);
     memcpy(path + length, suffix, extra);
-    FILE *file = fopen(path, "wb");
-    free(path);
+    return path;
+}
+
+/* Exclusive creation protects an existing file even if it appears mid-save. */
+static FILE *create_output(const char *path) {
+#ifdef _WIN32
+    int fd = _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, 0666);
+    if (fd < 0) return NULL;
+    FILE *file = _fdopen(fd, "wb");
+    if (!file) _close(fd);
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) return NULL;
+    FILE *file = fdopen(fd, "wb");
+    if (!file) close(fd);
+#endif
+    if (!file) remove(path);
+    return file;
+}
+
+static bool write_file(const Tokenizer *tok, const char *path, bool exclusive,
+                       bool (*write_contents)(FILE *, const Tokenizer *)) {
+    FILE *file = exclusive ? create_output(path) : fopen(path, "wb");
     if (!file) return false;
     bool ok = write_contents(file, tok);
-    if (fclose(file) != 0) ok = false;
+    if (fclose(file)) ok = false;
+    if (!ok && exclusive) remove(path);
     return ok;
 }
 
-bool tokenizer_save(Tokenizer *tok, const char *file_prefix) {
+static bool save(Tokenizer *tok, const char *file_prefix, bool exclusive) {
     if (!tok || !file_prefix || !*file_prefix) return false;
     /* The v1 format has no way to escape literal line breaks. */
     if (strpbrk(tok->pattern, "\r\n")) return false;
@@ -162,6 +191,22 @@ bool tokenizer_save(Tokenizer *tok, const char *file_prefix) {
         const char *name = tok->special_tokens[i].token;
         if (!*name || strpbrk(name, "\r\n")) return false;
     }
-    return write_file(tok, file_prefix, ".vocab", write_vocab) &&
-           write_file(tok, file_prefix, ".model", write_model);
+    char *vocab = output_path(file_prefix, ".vocab");
+    char *model = output_path(file_prefix, ".model");
+    bool ok = vocab && model && write_file(tok, vocab, exclusive, write_vocab);
+    if (ok) {
+        ok = write_file(tok, model, exclusive, write_model);
+        if (!ok && exclusive) remove(vocab);
+    }
+    free(vocab);
+    free(model);
+    return ok;
+}
+
+bool tokenizer_save(Tokenizer *tok, const char *file_prefix) {
+    return save(tok, file_prefix, false);
+}
+
+bool tokenizer_save_new(Tokenizer *tok, const char *file_prefix) {
+    return save(tok, file_prefix, true);
 }

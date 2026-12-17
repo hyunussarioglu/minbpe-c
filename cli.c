@@ -1,0 +1,326 @@
+/* Command line interface to the three tokenizers. */
+#define _XOPEN_SOURCE 700
+#include "minbpe/basic.h"
+#include "minbpe/internal.h"
+#include "minbpe/version.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+typedef enum { TRAIN, ENCODE, DECODE } Command;
+
+typedef struct {
+    Command command;
+    const char *input, *model, *special, *prefix;
+    bool basic, force;
+    int size, count;
+    char **args;
+} Options;
+
+static void usage(FILE *out) {
+    fputs("Usage: minbpe train  [--type basic|regex] [--vocab-size N] [--output PREFIX]\n"
+          "                     [--input FILE] [--force]\n"
+          "       minbpe encode [--model MODEL] [--allowed-special none|none_raise|all]\n"
+          "                     [--input FILE | [--] TEXT]\n"
+          "       minbpe decode [--model MODEL] [--input FILE | ID ...]\n"
+          "       minbpe --help | --version\n\n"
+          "Omit input or use --input - to read stdin. Use -- before text starting with '-'.\n"
+          "Train writes PREFIX.model and PREFIX.vocab. Defaults are regex, 512, tokenizer.\n"
+          "Use --force to replace existing files. MODEL is gpt4 (default) or a .model file.\n"
+          "MINBPE_MODEL_DIR overrides the directory containing the two gpt4 files.\n"
+          "Encode prints decimal IDs. Special tokens are literal by default (none),\n"
+          "rejected with none_raise or recognized with all. Decode writes raw bytes.\n", out);
+}
+
+static bool help(const char *arg) {
+    return !strcmp(arg, "--help") || !strcmp(arg, "-h");
+}
+
+static bool parse_options(Options *opt, int argc, char **argv) {
+    if (!strcmp(argv[1], "train")) opt->command = TRAIN;
+    else if (!strcmp(argv[1], "encode")) opt->command = ENCODE;
+    else if (!strcmp(argv[1], "decode")) opt->command = DECODE;
+    else return false;
+
+    int i = 2;
+    while (i < argc && argv[i][0] == '-') {
+        const char *key = argv[i++];
+        if (!strcmp(key, "--")) break;
+        if (opt->command == TRAIN && !strcmp(key, "--force")) {
+            opt->force = true;
+            continue;
+        }
+        if (i == argc || !*argv[i] || !strncmp(argv[i], "--", 2)) return false;
+        const char *value = argv[i++];
+        if (!strcmp(key, "--input")) opt->input = value;
+        else if (opt->command == TRAIN) {
+            if (!strcmp(key, "--output")) opt->prefix = value;
+            else if (!strcmp(key, "--type")) {
+                if (strcmp(value, "basic") && strcmp(value, "regex")) return false;
+                opt->basic = !strcmp(value, "basic");
+            } else if (!strcmp(key, "--vocab-size")) {
+                char *end;
+                errno = 0;
+                long n = strtol(value, &end, 10);
+                if (!isdigit((unsigned char)*value) || errno || *end || n < 256 ||
+                    n > 256 + MAX_MERGES) {
+                    fprintf(stderr, "minbpe: vocabulary size must be 256 through %d\n",
+                            256 + MAX_MERGES);
+                    return false;
+                }
+                opt->size = (int)n;
+            } else return false;
+        } else if (!strcmp(key, "--model")) opt->model = value;
+        else if (opt->command == ENCODE && !strcmp(key, "--allowed-special")) {
+            if (strcmp(value, "none") && strcmp(value, "none_raise") && strcmp(value, "all"))
+                return false;
+            opt->special = value;
+        } else return false;
+    }
+    opt->args = argv + i;
+    opt->count = argc - i;
+    if (opt->input || opt->command == TRAIN) return !opt->count;
+    return opt->command == DECODE || opt->count <= 1;
+}
+
+/* The library operates on a complete C string. Pipes need not be seekable. */
+static char *read_input(const char *path) {
+    bool use_stdin = !path || !strcmp(path, "-");
+    FILE *in = use_stdin ? stdin : fopen(path, "rb");
+    if (!in) {
+        perror(path);
+        return NULL;
+    }
+    const char *error = "could not buffer input";
+    size_t len = 0, capacity = 8192;
+    char *data = malloc(capacity);
+    while (data) {
+        size_t n = fread(data + len, 1, capacity - 1 - len, in);
+        if (ferror(in) || memchr(data + len, 0, n)) {
+            error = ferror(in) ? "input read failed" : "input contains a NUL byte";
+            free(data);
+            data = NULL;
+            break;
+        }
+        len += n;
+        if (feof(in)) {
+            data[len] = '\0';
+            break;
+        }
+        if (len == capacity - 1) {
+            char *next = capacity <= SIZE_MAX / 2 ? realloc(data, capacity * 2) : NULL;
+            if (!next) free(data);
+            data = next;
+            capacity *= 2;
+        }
+    }
+    if (!use_stdin) fclose(in);
+    if (!data) fprintf(stderr, "minbpe: %s\n", error);
+    return data;
+}
+
+static bool train(const Options *opt, const char *text) {
+    BasicTokenizer *basic = NULL;
+    RegexTokenizer *regex = NULL;
+    Tokenizer *base = NULL;
+    if (opt->basic) {
+        basic = basic_tokenizer_create();
+        if (basic_tokenizer_train(basic, text, opt->size, false)) base = &basic->base;
+    } else {
+        regex = regex_tokenizer_create(NULL);
+        if (regex_tokenizer_train(regex, text, opt->size, false)) base = &regex->base;
+    }
+    bool ok = false;
+    if (!base) fprintf(stderr, "minbpe: training failed\n");
+    else {
+        ok = opt->force ? tokenizer_save(base, opt->prefix) :
+                          tokenizer_save_new(base, opt->prefix);
+        if (!ok)
+            fprintf(stderr, "minbpe: cannot save '%s.model' and '%s.vocab'%s\n",
+                    opt->prefix, opt->prefix,
+                    opt->force ? "" : " (use --force to replace existing files)");
+    }
+    basic_tokenizer_destroy(basic);
+    regex_tokenizer_destroy(regex);
+    return ok;
+}
+
+static bool encode(RegexTokenizer *tok, const int *shuffle, const char *text, const char *special) {
+    size_t n;
+    int *ids = (tok->base.pattern[0] || tok->base.num_special_tokens) ?
+        regex_encode(tok, text, special, shuffle, &n) :
+        regex_encode_chunk(tok, (const uint8_t *)text, strlen(text), &n);
+    if (!ids) {
+        fprintf(stderr, "minbpe: encoding failed, check input encoding and special token policy\n");
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (printf("%s%d", i ? " " : "", ids[i]) < 0) break;
+    }
+    free(ids);
+    return putchar('\n') != EOF && !ferror(stdout);
+}
+
+static bool decode(Tokenizer *base, const int *inverse, const Options *opt, const char *text) {
+    int *ids = NULL;
+    size_t n = 0, capacity = 0;
+    for (int i = 0; i < (opt->count ? opt->count : 1); i++) {
+        const char *p = opt->count ? opt->args[i] : text;
+        while (*p) {
+            if (isspace((unsigned char)*p)) {
+                p++;
+                continue;
+            }
+            char *end;
+            errno = 0;
+            long id = strtol(p, &end, 10);
+            if (!isdigit((unsigned char)*p) || errno || id > INT_MAX ||
+                (*end && !isspace((unsigned char)*end))) {
+                fprintf(stderr, "minbpe: expected whitespace-separated decimal token IDs\n");
+                free(ids);
+                return false;
+            }
+            if (n == capacity) {
+                size_t next = capacity ? 2 * capacity : 128;
+                int *more = next > capacity && next <= SIZE_MAX / sizeof(int) ?
+                            realloc(ids, next * sizeof(int)) : NULL;
+                if (!more) {
+                    fprintf(stderr, "minbpe: too many token IDs\n");
+                    free(ids);
+                    return false;
+                }
+                ids = more;
+                capacity = next;
+            }
+            ids[n++] = (int)id;
+            p = end;
+        }
+    }
+    size_t len;
+    char *bytes = decode_ids(base, ids, n, inverse, &len);
+    free(ids);
+    if (!bytes) {
+        fprintf(stderr, "minbpe: decoding failed, check token IDs for this model\n");
+        return false;
+    }
+    bool ok = fwrite(bytes, 1, len, stdout) == len;
+    free(bytes);
+    return ok;
+}
+
+/* Resolve the installed share directory or the checkout relative to the binary,
+ * even when it is invoked through PATH from a different directory. */
+static char *with_suffix(const char *path, size_t n, const char *suffix) {
+    size_t extra = strlen(suffix) + 1;
+    if (n > SIZE_MAX - extra) return NULL;
+    char *result = malloc(n + extra);
+    if (result) {
+        memcpy(result, path, n);
+        memcpy(result + n, suffix, extra);
+    }
+    return result;
+}
+
+static char *bundled_model(const char *argv0) {
+    const char *dir = getenv("MINBPE_MODEL_DIR");
+    if (dir && *dir) return with_suffix(dir, strlen(dir), "/gpt4.model");
+    const char *exe = argv0;
+#if defined(__linux__)
+    char buffer[PATH_MAX];
+    if (realpath("/proc/self/exe", buffer)) exe = buffer;
+#elif defined(__APPLE__)
+    char buffer[PATH_MAX];
+    uint32_t size = sizeof(buffer);
+    if (!_NSGetExecutablePath(buffer, &size)) exe = buffer;
+#elif defined(_WIN32)
+    char buffer[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, buffer, MAX_PATH);
+    if (n && n < MAX_PATH) {
+        for (DWORD i = 0; i < n; i++) if (buffer[i] == '\\') buffer[i] = '/';
+        exe = buffer;
+    }
+#endif
+    const char *slash = strrchr(exe, '/');
+    if (!slash) return NULL;
+    size_t len = (size_t)(slash - exe);
+    char *path = with_suffix(exe, len, "/../share/minbpe/gpt4.model");
+    FILE *file = path ? fopen(path, "rb") : NULL;
+    if (file) {
+        fclose(file);
+        return path;
+    }
+    free(path);
+    return with_suffix(exe, len, "/../models/gpt4.model");
+}
+
+static bool run_model(const Options *opt, const char *text, const char *argv0) {
+    bool bundled = !strcmp(opt->model, "gpt4");
+    char *path = bundled ? bundled_model(argv0) : NULL;
+    const char *model = bundled ? path : opt->model;
+    RegexTokenizer *tok = regex_tokenizer_create(NULL);
+    bool ok = tok && model && tokenizer_load(&tok->base, model);
+    int shuffle[256], inverse[256];
+    bool shuffled = bundled || (ok && cl100k_specials_present(&tok->base));
+    if (ok && shuffled) {
+        size_t len = strlen(model);
+        if (len >= 6 && !strcmp(model + len - 6, ".model")) len -= 6;
+        char *table = with_suffix(model, len, ".byteshuffle");
+        ok = table && cl100k_load_shuffle(&tok->base, table, shuffle, inverse);
+        free(table);
+    }
+    if (!ok) {
+        fprintf(stderr, "minbpe: cannot load '%s'%s\n", model ? model : opt->model,
+                shuffled ? " and its .byteshuffle table (check MINBPE_MODEL_DIR)" : "");
+    } else if (opt->command == ENCODE) {
+        ok = encode(tok, shuffled ? shuffle : NULL, text, opt->special);
+    } else {
+        ok = decode(&tok->base, shuffled ? inverse : NULL, opt, text);
+    }
+    free(path);
+    regex_tokenizer_destroy(tok);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts("minbpe " MINBPE_VERSION);
+        return 0;
+    }
+    if ((argc == 2 && help(argv[1])) ||
+        (argc == 3 && help(argv[2]) && (!strcmp(argv[1], "train") ||
+         !strcmp(argv[1], "encode") || !strcmp(argv[1], "decode")))) {
+        usage(stdout);
+        return 0;
+    }
+    Options opt = {.model = "gpt4", .special = "none", .prefix = "tokenizer", .size = 512};
+    if (argc < 2 || !parse_options(&opt, argc, argv)) {
+        fprintf(stderr, "minbpe: invalid command or arguments\n");
+        usage(stderr);
+        return 2;
+    }
+    char *input = opt.count ? NULL : read_input(opt.input);
+    if (!opt.count && !input) return 1;
+    const char *text = opt.count ? opt.args[0] : input;
+    bool ok = opt.command == TRAIN ? train(&opt, text) : run_model(&opt, text, argv[0]);
+    free(input);
+    if (fflush(stdout) || ferror(stdout)) {
+        fprintf(stderr, "minbpe: could not write output\n");
+        return 1;
+    }
+    return ok ? 0 : 1;
+}
