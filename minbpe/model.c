@@ -47,14 +47,14 @@ static bool read_model(FILE *file, Tokenizer *tok) {
     char line[256];
     if (read_line(file, line, sizeof(line)) != 1 || strcmp(line, "minbpe v1") != 0)
         return false;
-    if (read_line(file, tok->pattern, sizeof(tok->pattern)) != 1 ||
-        (tok->pattern[0] && !regex_pattern_valid(tok->pattern)))
-        return false;
+    if (read_line(file, tok->pattern, sizeof(tok->pattern)) != 1) return false;
 
     int count;
     if (read_line(file, line, sizeof(line)) != 1 || !parse_number(line, &count) ||
         count > MAX_SPECIAL_TOKENS)
         return false;
+    if ((tok->pattern[0] || count) && !regex_prepare_pattern(tok)) return false;
+
     for (int i = 0; i < count; i++) {
         if (read_line(file, line, sizeof(line)) != 1) return false;
         /* The token itself may contain spaces, including trailing spaces. */
@@ -186,7 +186,7 @@ static bool write_file(const Tokenizer *tok, const char *path, bool exclusive,
 static bool save(Tokenizer *tok, const char *file_prefix, bool exclusive) {
     if (!tok || !file_prefix || !*file_prefix) return false;
     /* The v1 format has no way to escape literal line breaks. */
-    if (strpbrk(tok->pattern, "\r\n")) return false;
+    if (!memchr(tok->pattern, 0, sizeof(tok->pattern)) || strpbrk(tok->pattern, "\r\n")) return false;
     for (size_t i = 0; i < tok->num_special_tokens; i++) {
         const char *name = tok->special_tokens[i].token;
         if (!*name || strpbrk(name, "\r\n")) return false;

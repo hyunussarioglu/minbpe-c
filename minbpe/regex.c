@@ -37,15 +37,61 @@ bool regex_pattern_valid(const char *pattern) {
     return true;
 }
 
+struct MinbpePattern {
+    pcre2_code *code;
+    char source[MAX_PATTERN_LENGTH];
+};
+
+void regex_free_pattern(struct MinbpePattern *pattern) {
+    if (!pattern) return;
+    pcre2_code_free(pattern->code);
+    free(pattern);
+}
+
+static const pcre2_code *cached_pattern(const Tokenizer *tok) {
+    const struct MinbpePattern *pattern = tok->compiled_pattern;
+    if (pattern && !strncmp(pattern->source, tok->pattern, sizeof(tok->pattern)))
+        return pattern->code;
+    return NULL;
+}
+
+/* Only create, load and train may replace the tokenizer's compiled code. */
+bool regex_prepare_pattern(Tokenizer *tok) {
+    if (cached_pattern(tok)) return true;
+    if (!memchr(tok->pattern, 0, sizeof(tok->pattern))) return false;
+    struct MinbpePattern *pattern = malloc(sizeof(*pattern));
+    if (!pattern) return false;
+    pattern->code = compile_pattern(tok->pattern);
+    if (!pattern->code) {
+        free(pattern);
+        return false;
+    }
+#ifndef MINBPE_NO_JIT
+    /* PCRE2 uses the interpreter if JIT is unavailable. Restrict JIT to
+     * the built-in pattern so custom patterns retain their match limits. */
+    if (!strcmp(tok->pattern, GPT4_SPLIT_PATTERN))
+        (void)pcre2_jit_compile(pattern->code, PCRE2_JIT_COMPLETE);
+#endif
+    strcpy(pattern->source, tok->pattern);
+    regex_free_pattern(tok->compiled_pattern);
+    tok->compiled_pattern = pattern;
+    return true;
+}
+
 /* Both encoding and training visit slices of the original input. */
 typedef bool (*ChunkVisitor)(const char *text, size_t len, void *context);
 
-static bool visit_chunks(const char *text, size_t len, pcre2_code *re,
+static bool visit_chunks(const char *text, size_t len, const pcre2_code *re,
                          pcre2_match_data *data, ChunkVisitor visit, void *context) {
     size_t pos = 0;
     uint32_t options = PCRE2_NOTEMPTY;
     while (pos < len) {
         int rc = pcre2_match(re, (PCRE2_SPTR)text, len, pos, options, data, NULL);
+        if (rc == PCRE2_ERROR_JIT_STACKLIMIT) {
+            /* Retry this match and finish this subject with the interpreter. */
+            options |= PCRE2_NO_JIT;
+            rc = pcre2_match(re, (PCRE2_SPTR)text, len, pos, options, data, NULL);
+        }
         if (rc == PCRE2_ERROR_NOMATCH) return visit(text + pos, len - pos, context);
         if (rc < 0) return false;
         /* The first successful match validated the entire immutable subject.
@@ -83,13 +129,10 @@ static bool record_end(const char *text, size_t len, void *context) {
     return true;
 }
 
-static bool split_boundaries(const char *text, const char *pattern, Boundaries *chunks) {
-    pcre2_code *re = compile_pattern(pattern);
-    if (!re) return false;
+static bool split_boundaries(const char *text, const pcre2_code *re, Boundaries *chunks) {
     pcre2_match_data *data = pcre2_match_data_create_from_pattern(re, NULL);
     bool ok = data && visit_chunks(text, strlen(text), re, data, record_end, chunks);
     pcre2_match_data_free(data);
-    pcre2_code_free(re);
     return ok;
 }
 
@@ -99,7 +142,11 @@ bool regex_split_text(const char *text, const char *pattern, char ***chunks, siz
     *chunks = NULL;
     *num_chunks = 0;
     Boundaries spans = {.start = text};
-    if (!split_boundaries(text, pattern, &spans)) {
+    pcre2_code *re = compile_pattern(pattern);
+    if (!re) return false;
+    bool ok = split_boundaries(text, re, &spans);
+    pcre2_code_free(re);
+    if (!ok) {
         free(spans.ends);
         return false;
     }
@@ -130,13 +177,17 @@ bool regex_split_text(const char *text, const char *pattern, char ***chunks, siz
 
 RegexTokenizer *regex_tokenizer_create(const char *pattern) {
     if (!pattern) pattern = GPT4_SPLIT_PATTERN;
-    if (!regex_pattern_valid(pattern)) return NULL;
+    if (strlen(pattern) >= MAX_PATTERN_LENGTH) return NULL;
     RegexTokenizer *tok = malloc(sizeof(*tok));
     if (!tok || !tokenizer_init(&tok->base)) {
         free(tok);
         return NULL;
     }
     strcpy(tok->base.pattern, pattern);
+    if (!regex_prepare_pattern(&tok->base)) {
+        regex_tokenizer_destroy(tok);
+        return NULL;
+    }
     return tok;
 }
 
@@ -166,7 +217,8 @@ bool regex_tokenizer_register_special_tokens(RegexTokenizer *tok, const char **t
 bool regex_tokenizer_train(RegexTokenizer *tok, const char *text, size_t vocab_size, bool verbose) {
     if (!tok || !text || vocab_size < 256 || vocab_size > 256 + MAX_MERGES) return false;
     Boundaries spans = {.start = text};
-    bool ok = split_boundaries(text, tok->base.pattern, &spans) &&
+    bool ok = regex_prepare_pattern(&tok->base) &&
+              split_boundaries(text, tok->base.compiled_pattern->code, &spans) &&
               tokenizer_fit(&tok->base, text, spans.ends, spans.count, vocab_size, verbose);
     free(spans.ends);
     return ok;
@@ -222,8 +274,16 @@ int *regex_encode(RegexTokenizer *tok, const char *text, const char *allowed_spe
     bool reject = !strcmp(allowed_special, "none_raise");
     if (!allow && !reject && strcmp(allowed_special, "none")) return NULL;
 
-    pcre2_code *re = compile_pattern(tok->base.pattern);
-    if (!re) return NULL;
+    /* Callers can edit the public pattern. Use a temporary on a mismatch
+     * so parallel encodes never replace each other's code or match state. */
+    const pcre2_code *re = cached_pattern(&tok->base);
+    pcre2_code *temporary = NULL;
+    if (!re) {
+        if (!memchr(tok->base.pattern, 0, sizeof(tok->base.pattern))) return NULL;
+        temporary = compile_pattern(tok->base.pattern);
+        if (!temporary) return NULL;
+        re = temporary;
+    }
     pcre2_match_data *data = pcre2_match_data_create_from_pattern(re, NULL);
     size_t len = strlen(text);
     Encoder enc = {&tok->base, shuffle, allocate_ids(len), 0};
@@ -247,7 +307,7 @@ int *regex_encode(RegexTokenizer *tok, const char *text, const char *allowed_spe
     }
     if (ok) ok = visit_chunks(text + start, len - start, re, data, append_ids, &enc);
     pcre2_match_data_free(data);
-    pcre2_code_free(re);
+    pcre2_code_free(temporary);
     if (!ok) {
         free(enc.ids);
         return NULL;

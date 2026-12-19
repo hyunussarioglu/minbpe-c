@@ -20,11 +20,11 @@ jobs:
         run: make all test
       - name: Check memory and undefined behavior
         run: make sanitize
-      - name: Check wide training positions
-        run: make -B test CFLAGS="-Wall -Wextra -O2 -std=c99 -DMINBPE_WIDE_POSITIONS"
+      - name: Check wide training positions and PCRE2 without JIT
+        run: make -B test CFLAGS="-Wall -Wextra -O2 -std=c99 -DMINBPE_WIDE_POSITIONS -DMINBPE_NO_JIT"
       - name: Exercise the offline benchmarks
         if: matrix.compiler == 'gcc'
-        run: make -B benchmark benchmark-memory BENCH_ARGS="--suite --train"
+        run: make -B bin/minbpe benchmark benchmark-memory BENCH_ARGS="--suite --train --batch-cli ./bin/minbpe"
       - name: Test source archive and staged install
         if: matrix.compiler == 'gcc'
         run: make distcheck

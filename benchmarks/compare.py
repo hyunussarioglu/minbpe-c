@@ -2,13 +2,15 @@
 
 Native timings cover the C API calls via ctypes. The optional tiktoken comparison
 also measures a Python adapter with the same str and list[int] boundary as
-tiktoken. Validation and model loading are always outside the timers.
+tiktoken. Only the optional CLI measurements include process startup and
+model loading. Output validation is outside all timers.
 """
 
 import argparse
 import ctypes as C
 import json
 import random
+import subprocess
 import sys
 from array import array
 from contextlib import contextmanager
@@ -18,6 +20,7 @@ from string import ascii_lowercase
 from time import perf_counter_ns
 
 RUNS = 7
+PROMPT = b"Summarize this article in three sentences."
 Ptr, Bytes, Size, Ids = C.c_void_p, C.c_char_p, C.c_size_t, C.POINTER(C.c_int)
 
 
@@ -25,7 +28,7 @@ def cases(article, suite):
     yield "article", article
     if not suite:
         return
-    yield "prompt", b"Summarize this article in three sentences."
+    yield "prompt", PROMPT
     # Fixed synthetic samples keep comparisons stable as the repository changes.
     code = """static int find_{i}(const int *keys, size_t n, int key) {{
     for (size_t j = 0; j < n; ++j) {{
@@ -150,6 +153,25 @@ def measure(case, data, engine, run, expected=None):
     return expected
 
 
+def benchmark_batch(cli, native):
+    records = 10_000
+    batch = (PROMPT + b"\n") * records
+    ids, _, _, _ = native(PROMPT)
+    for command, line in (("encode", " ".join(map(str, ids))), ("count", str(len(ids)))):
+        expected = (line.encode() + b"\n") * records
+        args = [cli, command, "--lines"]
+        times = []
+        for _ in range(RUNS + 1):
+            start = perf_counter_ns()
+            result = subprocess.check_output(args, input=batch)
+            times.append(perf_counter_ns() - start)
+            if result != expected:
+                raise SystemExit(f"{command} --lines output differs from the C API")
+        ms = median(times[1:]) / 1e6
+        print(f"{command} --lines ({records} prompts, including model load)  "
+              f"{ms:.3f} ms  {records * 1000 / ms:.0f} prompts/s", file=sys.stderr)
+
+
 def benchmark_training(lib, data, kind):
     prefix = kind + "_tokenizer_"
     params = (Bytes,) if kind == "regex" else ()
@@ -179,12 +201,13 @@ if __name__ == "__main__":
     parser.add_argument("--library", default="./libminbpe.so", help="path to a minbpe shared library")
     parser.add_argument("--suite", action="store_true", help="include code, JSON, languages and long runs")
     parser.add_argument("--tiktoken", action="store_true", help="check every ID against cl100k_base")
+    parser.add_argument("--batch-cli", metavar="PATH", help="also time batch encoding and counting with this CLI")
     parser.add_argument("--train", action="store_true", help="also time Basic and Regex training")
     options = parser.parse_args()
     library = C.CDLL(str(Path(options.library).resolve()))
     corpus = Path("tests/taylorswift.txt").read_bytes()
     reference = reference_tokenizer() if options.tiktoken else None
-    print(f"{options.library}, one warm-up then median of {RUNS} runs excluding model load",
+    print(f"{options.library}, one warm-up then median of {RUNS} runs excluding model load for API calls",
           file=sys.stderr)
     print("case\tengine\tbytes\ttokens\tencode_ms\tdecode_ms\tencode_MB_s\tdecode_MB_s")
     token_count = 0
@@ -195,6 +218,8 @@ if __name__ == "__main__":
             if reference:
                 measure(name, data, "minbpe-c-python", adapted, actual)
                 measure(name, data, "tiktoken", reference, actual)
+        if options.batch_cli:
+            benchmark_batch(options.batch_cli, native)
     if reference:
         print(f"All {token_count:,} token IDs per pass match cl100k_base.", file=sys.stderr)
     if options.train:

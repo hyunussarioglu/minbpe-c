@@ -201,7 +201,11 @@ See [RELEASING.md](RELEASING.md) for the release procedure.
 
 ### API and error handling
 
-Recompile callers against the updated headers. Basic and Regex training, special-token registration, model loading and saving now return `bool`. A failed training, registration or load leaves the previous tokenizer usable. Successful retraining replaces the old merges and keeps registered specials if their IDs still fit. Empty training input produces a byte-only model, plus any registered specials.
+Rebuild C applications against the updated headers. `Tokenizer` now contains a pointer to its compiled PCRE2 pattern, which changes the layout of the public structs. The `minbpe v1` file format and public function signatures are unchanged.
+
+Each encoder call uses its own match data. Multiple threads can encode with the same tokenizer while it is read-only. Give training, loading, registration, direct edits and destruction exclusive access. PCRE2 uses JIT for the built-in pattern when available. To use the interpreter for all patterns, build with `make -B CFLAGS="-Wall -Wextra -O2 -std=c99 -DMINBPE_NO_JIT"`.
+
+Basic and Regex training, special-token registration, model loading and saving return `bool`. A failed training, registration or load leaves the previous tokenizer usable. Successful retraining replaces the old merges and keeps registered specials if their IDs still fit. Empty training input produces a byte-only model, plus any registered specials.
 
 - Input text is a NUL-terminated C string. Regex and GPT-4 expect valid UTF-8. Custom patterns preserve unmatched spans as separate chunks. PCRE2's `\C` byte escape is disabled to keep matches on character boundaries.
 - Free successful encode and decode results with `free()`. An empty encoding has a non-NULL buffer and length zero. On failure, encoding returns `NULL` and sets the output length to zero. Decoding an unknown ID returns `NULL`.
@@ -471,7 +475,17 @@ Run `make test` for a normal build or `make sanitize` with GCC or Clang on Linux
 
 ### Benchmarks
 
-On this Linux machine, the new encoder took **4.23 ms** to encode 32,768 uninterrupted random letters, down from **391.58 ms** in [`52f7412`](https://github.com/hyunussarioglu/minbpe-c/commit/52f7412534262508a605741096e5c93fe30c681b). The same change made little difference to a long run of one letter, where a linear pass already merges many pairs at once.
+#### Reusing compiled PCRE2 patterns
+
+In a Linux benchmark, encoding 10,000 short prompts with `--lines` took **42 ms**, down from **260 ms** at [`6a17c30`](https://github.com/hyunussarioglu/minbpe-c/commit/6a17c30c28da11d1f1024b8829830c76bd2ce45c). Both builds loaded the model once per batch. The optimized build reused its compiled split pattern for every line and used PCRE2 JIT for the built-in pattern.
+
+| Workload | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| Encode one 42-byte prompt via the C API | 22.45 µs | 1.96 µs | 11.4× |
+| `encode --lines`, 10,000 prompts | 259.76 ms | 42.19 ms | 6.2× |
+| `count --lines`, 10,000 prompts | 258.58 ms | 35.26 ms | 7.3× |
+
+The API row measures a single call through `ctypes` with the model already loaded. The CLI rows include process startup, model loading, pipes and output formatting. Each line contains the same nine-token prompt. The benchmark checks every output line against the C API.
 
 #### Comparison with tiktoken
 
@@ -481,19 +495,21 @@ Median milliseconds per call, lower is better.
 
 | Input | UTF-8 bytes | Tokens | minbpe-c encode | tiktoken encode | minbpe-c decode | tiktoken decode |
 |---|---:|---:|---:|---:|---:|---:|
-| Short prompt | 42 | 9 | 0.0237 | 0.0038 | 0.0029 | 0.0011 |
-| Bundled article | 185,767 | 49,297 | 14.402 | 22.827 | 2.396 | 2.355 |
-| Generated C source | 164,778 | 60,440 | 11.007 | 25.267 | 1.791 | 1.721 |
-| Multilingual and emoji | 108,544 | 46,080 | 5.111 | 9.003 | 1.237 | 1.030 |
-| JSON Lines | 158,207 | 53,296 | 8.573 | 19.132 | 1.515 | 1.475 |
-| Random letters, 1 KiB | 1,024 | 557 | 0.0674 | 0.0910 | 0.0169 | 0.0166 |
-| Random letters, 8 KiB | 8,192 | 4,420 | 0.966 | 1.313 | 0.163 | 0.180 |
-| Random letters, 32 KiB | 32,768 | 17,703 | 4.777 | 5.790 | 0.724 | 0.707 |
-| Repeated `a`, 8 KiB | 8,192 | 1,024 | 0.128 | 1.561 | 0.0322 | 0.0204 |
+| Short prompt | 42 | 9 | 0.002844 | 0.003365 | 0.002624 | 0.000871 |
+| Bundled article | 185,767 | 49,297 | 9.965 | 23.921 | 2.323 | 2.732 |
+| Generated C source | 164,778 | 60,440 | 5.538 | 23.967 | 1.964 | 1.831 |
+| Multilingual and emoji | 108,544 | 46,080 | 4.171 | 8.744 | 1.500 | 1.052 |
+| JSON Lines | 158,207 | 53,296 | 5.095 | 18.917 | 1.887 | 1.606 |
+| Random letters, 1 KiB | 1,024 | 557 | 0.051 | 0.088 | 0.017 | 0.016 |
+| Random letters, 8 KiB | 8,192 | 4,420 | 0.941 | 1.310 | 0.176 | 0.192 |
+| Random letters, 32 KiB | 32,768 | 17,703 | 5.093 | 6.822 | 0.768 | 0.925 |
+| Repeated `a`, 8 KiB | 8,192 | 1,024 | 0.097 | 1.434 | 0.033 | 0.020 |
 
-In this run, minbpe-c encoded the larger inputs faster. tiktoken was faster on the short prompt and most decoding cases. Results depend on the text, machine and language bindings. Treat small differences, especially timings of a few microseconds, as noise.
+In this run, minbpe-c encoded the larger inputs faster. Decoding performance varied by input. Results depend on the text, machine and language bindings. Treat small differences, especially timings of a few microseconds, as noise.
 
-#### Long chunks before and after
+#### Long chunks before and after v1.0.0 optimizations
+
+The v1.0.0 encoder took **4.23 ms** to encode 32,768 uninterrupted random letters, down from **391.58 ms** in [`52f7412`](https://github.com/hyunussarioglu/minbpe-c/commit/52f7412534262508a605741096e5c93fe30c681b). The same change made little difference to a long run of one letter, where a linear pass already merges many pairs at once.
 
 These timings isolate the minbpe-c encode call through `ctypes`, with UTF-8 input ready and the result still in C memory. They exclude converting the output to Python and freeing it. The speedups compare the two C builds.
 
@@ -519,24 +535,41 @@ The default trainer uses 32-bit positions for up to 4,294,967,295 bytes across c
 
 #### Reproduce the measurements
 
-The test machine ran Debian 13 on an AMD EPYC 9V74 cloud CPU with GCC 14.2 (`-O2 -std=c99`), PCRE2 10.46 and Python 3.12.14. The timing runs used one logical CPU, one warm-up and seven measured calls per case. Model loading, input generation and result validation are outside the timers.
+The test machine ran Debian 13 on an AMD EPYC 9V74 cloud CPU with GCC 14.2 (`-O2 -std=c99`), PCRE2 10.46 and Python 3.12.14. The timing runs used one logical CPU, one warm-up and seven measured calls per case. Input generation and result validation are outside the timers. The CLI measurements include model loading.
 
 [The script](benchmarks/compare.py) uses the bundled article, a fixed prompt, generated C functions and JSON records, and a repeated line of Turkish, Chinese, Japanese, Korean and emoji. The random cases are prefixes of one lowercase ASCII string generated with seed 42. The script prints tab-separated latency and throughput (decimal MB/s of original UTF-8 data) and stops on any ID or round-trip mismatch.
 
 ```bash
 # Linux, offline with the Python standard library
-make benchmark BENCH_ARGS="--suite --train"
+make bin/minbpe benchmark BENCH_ARGS="--suite --train --batch-cli ./bin/minbpe"
 make benchmark-memory
 
 # Optional Python comparison. The first run may download cl100k_base.
 python3 -m pip install tiktoken==0.14.0
-make benchmark BENCH_ARGS="--suite --tiktoken --train"
+make bin/minbpe benchmark BENCH_ARGS="--suite --tiktoken --train --batch-cli ./bin/minbpe"
 ```
 
 The `minbpe-c` rows time the native API calls. Compare the `minbpe-c-python` and `tiktoken` rows for equivalent Python inputs and outputs. The optional `--train` flag times training on one copy of the article.
 
 <details>
-<summary>Compare with the previous C build on the same CPU</summary>
+<summary>Compare batch performance before and after PCRE2 reuse</summary>
+
+From a Git checkout, build both revisions and run the same benchmark script on a CPU available to your process.
+
+```bash
+cpu=2
+before=$(mktemp -d)
+git archive 6a17c30 | tar -x -C "$before"
+make -C "$before" bin/minbpe libminbpe.so
+make bin/minbpe libminbpe.so
+taskset -c "$cpu" python3 benchmarks/compare.py --suite --library "$before/libminbpe.so" --batch-cli "$before/bin/minbpe"
+taskset -c "$cpu" python3 benchmarks/compare.py --suite --batch-cli ./bin/minbpe
+```
+
+</details>
+
+<details>
+<summary>Compare long chunks and training memory with the earlier C build</summary>
 
 Run from the repository root after building the current version. Pick a CPU available on your machine.
 
