@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add a `count` command that uses the same model and special-token policy as
+  `encode`.
+- Process independent lines with `encode --lines`, `decode --lines` and
+  `count --lines`, loading the model once per invocation.
+
 ## 1.0.0
 
 First versioned release of minbpe-c. The [release checklist](RELEASING.md)

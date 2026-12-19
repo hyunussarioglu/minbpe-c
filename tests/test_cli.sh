@@ -36,7 +36,7 @@ version=$(awk -F'"' '/^#define MINBPE_VERSION / {print $2}' "$root/minbpe/versio
 expect_line "minbpe $version" --version
 "$cli" --help >help
 test -s help || fail "missing help"
-for command in train encode decode; do
+for command in train encode decode count; do
     "$cli" "$command" --help >help
     test -s help || fail "missing $command help"
 done
@@ -129,6 +129,44 @@ reject train --type invalid --input corpus --output bad
 reject train --vocab-size 255 --input corpus --output bad
 reject train --vocab-size 259x --input corpus --output bad
 test ! -e bad.model && test ! -e bad.vocab || fail "invalid training wrote files"
+# Batch mode accepts CRLF, empty records and a final line without LF.
+printf 'hello world\r\n\r\nhello<|endoftext|>' >records
+printf '15339 1917\n\n15339 100257\n' >expected
+"$cli" encode --lines --allowed-special all --input records >batch.ids
+cmp expected batch.ids
+printf 'hello world\n\nhello<|endoftext|>\n' >expected
+"$cli" decode --lines <batch.ids >decoded
+cmp expected decoded
+printf '2\n0\n2\n' >expected
+"$cli" count --lines --allowed-special all <records >actual
+cmp expected actual
+expect_line '2' count 'hello world'
+expect_line '0' count </dev/null
+expect_line '5' count --model basic.model --input corpus
+for command in encode decode count; do
+    "$cli" "$command" --lines </dev/null >actual
+    test ! -s actual || fail "empty batch emitted a record"
+    reject "$command" --lines 65
+done
+
+# Exercise line buffer growth and preserve binary output within a record.
+awk 'BEGIN {for (i=0;i<10000;i++) printf "a"; print ""}' >records
+"$cli" encode --model basic.model --lines <records >batch.ids
+"$cli" decode --model basic.model --lines <batch.ids >decoded
+cmp records decoded
+printf '0 65 0\r\n66' >batch.ids
+printf '\000A\000\nB\n' >expected
+"$cli" decode --model basic.model --lines --input batch.ids >decoded
+cmp expected decoded
+printf '65\n42x\n66\n' >batch.ids
+reject decode --model basic.model --lines --input batch.ids
+grep -Fq 'input line 2' errors
+printf 'A\n' >expected
+cmp expected actual
+reject count --allowed-special none_raise '<|endoftext|>'
+reject encode --lines --input binary
+reject train --lines
+
 export MINBPE_MODEL_DIR="$PWD/missing"
 reject encode hello
 reject decode 15339

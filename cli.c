@@ -18,12 +18,12 @@
 #include <mach-o/dyld.h>
 #endif
 
-typedef enum { TRAIN, ENCODE, DECODE } Command;
+typedef enum { TRAIN, ENCODE, DECODE, COUNT } Command;
 
 typedef struct {
     Command command;
     const char *input, *model, *special, *prefix;
-    bool basic, force;
+    bool basic, force, lines;
     int size, count;
     char **args;
 } Options;
@@ -32,15 +32,19 @@ static void usage(FILE *out) {
     fputs("Usage: minbpe train  [--type basic|regex] [--vocab-size N] [--output PREFIX]\n"
           "                     [--input FILE] [--force]\n"
           "       minbpe encode [--model MODEL] [--allowed-special none|none_raise|all]\n"
-          "                     [--input FILE | [--] TEXT]\n"
-          "       minbpe decode [--model MODEL] [--input FILE | ID ...]\n"
+          "                     [--lines] [--input FILE | [--] TEXT]\n"
+          "       minbpe count  [--model MODEL] [--allowed-special none|none_raise|all]\n"
+          "                     [--lines] [--input FILE | [--] TEXT]\n"
+          "       minbpe decode [--model MODEL] [--lines] [--input FILE | ID ...]\n"
           "       minbpe --help | --version\n\n"
           "Omit input or use --input - to read stdin. Use -- before text starting with '-'.\n"
           "Train writes PREFIX.model and PREFIX.vocab. Defaults are regex, 512, tokenizer.\n"
           "Use --force to replace existing files. MODEL is gpt4 (default) or a .model file.\n"
           "MINBPE_MODEL_DIR overrides the directory containing the two gpt4 files.\n"
           "Encode prints decimal IDs. Special tokens are literal by default (none),\n"
-          "rejected with none_raise or recognized with all. Decode writes raw bytes.\n", out);
+          "rejected with none_raise or recognized with all. Count prints the number of IDs.\n"
+          "With --lines, read one record per line from a file or stdin. LF and CRLF\n"
+          "delimit records. Decode writes raw bytes and adds LF after each record in line mode.\n", out);
 }
 
 static bool help(const char *arg) {
@@ -51,6 +55,7 @@ static bool parse_options(Options *opt, int argc, char **argv) {
     if (!strcmp(argv[1], "train")) opt->command = TRAIN;
     else if (!strcmp(argv[1], "encode")) opt->command = ENCODE;
     else if (!strcmp(argv[1], "decode")) opt->command = DECODE;
+    else if (!strcmp(argv[1], "count")) opt->command = COUNT;
     else return false;
 
     int i = 2;
@@ -59,6 +64,10 @@ static bool parse_options(Options *opt, int argc, char **argv) {
         if (!strcmp(key, "--")) break;
         if (opt->command == TRAIN && !strcmp(key, "--force")) {
             opt->force = true;
+            continue;
+        }
+        if (opt->command != TRAIN && !strcmp(key, "--lines")) {
+            opt->lines = true;
             continue;
         }
         if (i == argc || !*argv[i] || !strncmp(argv[i], "--", 2)) return false;
@@ -82,7 +91,8 @@ static bool parse_options(Options *opt, int argc, char **argv) {
                 opt->size = (int)n;
             } else return false;
         } else if (!strcmp(key, "--model")) opt->model = value;
-        else if (opt->command == ENCODE && !strcmp(key, "--allowed-special")) {
+        else if ((opt->command == ENCODE || opt->command == COUNT) &&
+                 !strcmp(key, "--allowed-special")) {
             if (strcmp(value, "none") && strcmp(value, "none_raise") && strcmp(value, "all"))
                 return false;
             opt->special = value;
@@ -90,7 +100,7 @@ static bool parse_options(Options *opt, int argc, char **argv) {
     }
     opt->args = argv + i;
     opt->count = argc - i;
-    if (opt->input || opt->command == TRAIN) return !opt->count;
+    if (opt->lines || opt->input || opt->command == TRAIN) return !opt->count;
     return opt->command == DECODE || opt->count <= 1;
 }
 
@@ -156,20 +166,26 @@ static bool train(const Options *opt, const char *text) {
     return ok;
 }
 
-static bool encode(RegexTokenizer *tok, const int *shuffle, const char *text, const char *special) {
+static bool encode(RegexTokenizer *tok, const int *shuffle, const char *text,
+                   const Options *opt) {
     size_t n;
     int *ids = (tok->base.pattern[0] || tok->base.num_special_tokens) ?
-        regex_encode(tok, text, special, shuffle, &n) :
+        regex_encode(tok, text, opt->special, shuffle, &n) :
         regex_encode_chunk(tok, (const uint8_t *)text, strlen(text), &n);
     if (!ids) {
         fprintf(stderr, "minbpe: encoding failed, check input encoding and special token policy\n");
         return false;
     }
-    for (size_t i = 0; i < n; i++) {
-        if (printf("%s%d", i ? " " : "", ids[i]) < 0) break;
+    bool ok = true;
+    if (opt->command == COUNT) {
+        ok = printf("%zu\n", n) >= 0;
+    } else {
+        for (size_t i = 0; ok && i < n; i++)
+            ok = printf("%s%d", i ? " " : "", ids[i]) >= 0;
+        if (ok) ok = putchar('\n') != EOF;
     }
     free(ids);
-    return putchar('\n') != EOF && !ferror(stdout);
+    return ok;
 }
 
 static bool decode(Tokenizer *base, const int *inverse, const Options *opt, const char *text) {
@@ -216,6 +232,66 @@ static bool decode(Tokenizer *base, const int *inverse, const Options *opt, cons
     }
     bool ok = fwrite(bytes, 1, len, stdout) == len;
     free(bytes);
+    return ok;
+}
+
+static bool process_record(RegexTokenizer *tok, const int *shuffle, const int *inverse,
+                           const Options *opt, const char *text) {
+    if (opt->command != DECODE) return encode(tok, shuffle, text, opt);
+    return decode(&tok->base, inverse, opt, text) &&
+           (!opt->lines || putchar('\n') != EOF);
+}
+
+static bool process_lines(RegexTokenizer *tok, const int *shuffle, const int *inverse,
+                          const Options *opt) {
+    bool use_stdin = !opt->input || !strcmp(opt->input, "-");
+    FILE *in = use_stdin ? stdin : fopen(opt->input, "rb");
+    if (!in) {
+        perror(opt->input);
+        return false;
+    }
+
+    size_t len = 0, capacity = 256, line = 1;
+    char *text = malloc(capacity);
+    bool ok = text != NULL;
+    if (!ok) fprintf(stderr, "minbpe: could not buffer input\n");
+    while (ok) {
+        int c = fgetc(in);
+        if (c == EOF && ferror(in)) {
+            fprintf(stderr, "minbpe: input read failed\n");
+            ok = false;
+            break;
+        }
+        if (c == EOF && !len) break;
+        if (c == '\n' || c == EOF) {
+            if (c == '\n' && len && text[len - 1] == '\r') len--;
+            text[len] = '\0';
+            ok = process_record(tok, shuffle, inverse, opt, text);
+            if (c == EOF) break;
+            len = 0;
+            if (ok) line++;
+            continue;
+        }
+        if (!c) {
+            fprintf(stderr, "minbpe: input contains a NUL byte\n");
+            ok = false;
+            break;
+        }
+        if (len == capacity - 1) {
+            char *larger = capacity <= SIZE_MAX / 2 ? realloc(text, capacity * 2) : NULL;
+            if (!larger) {
+                fprintf(stderr, "minbpe: could not buffer input\n");
+                ok = false;
+                break;
+            }
+            text = larger;
+            capacity *= 2;
+        }
+        text[len++] = (char)c;
+    }
+    if (!ok) fprintf(stderr, "minbpe: failed on input line %zu\n", line);
+    free(text);
+    if (!use_stdin) fclose(in);
     return ok;
 }
 
@@ -282,10 +358,10 @@ static bool run_model(const Options *opt, const char *text, const char *argv0) {
     if (!ok) {
         fprintf(stderr, "minbpe: cannot load '%s'%s\n", model ? model : opt->model,
                 shuffled ? " and its .byteshuffle table (check MINBPE_MODEL_DIR)" : "");
-    } else if (opt->command == ENCODE) {
-        ok = encode(tok, shuffled ? shuffle : NULL, text, opt->special);
+    } else if (opt->lines) {
+        ok = process_lines(tok, shuffled ? shuffle : NULL, shuffled ? inverse : NULL, opt);
     } else {
-        ok = decode(&tok->base, shuffled ? inverse : NULL, opt, text);
+        ok = process_record(tok, shuffled ? shuffle : NULL, shuffled ? inverse : NULL, opt, text);
     }
     free(path);
     regex_tokenizer_destroy(tok);
@@ -303,7 +379,8 @@ int main(int argc, char **argv) {
     }
     if ((argc == 2 && help(argv[1])) ||
         (argc == 3 && help(argv[2]) && (!strcmp(argv[1], "train") ||
-         !strcmp(argv[1], "encode") || !strcmp(argv[1], "decode")))) {
+         !strcmp(argv[1], "encode") || !strcmp(argv[1], "decode") ||
+         !strcmp(argv[1], "count")))) {
         usage(stdout);
         return 0;
     }
@@ -313,8 +390,9 @@ int main(int argc, char **argv) {
         usage(stderr);
         return 2;
     }
-    char *input = opt.count ? NULL : read_input(opt.input);
-    if (!opt.count && !input) return 1;
+    bool buffer_input = !opt.lines && !opt.count;
+    char *input = buffer_input ? read_input(opt.input) : NULL;
+    if (buffer_input && !input) return 1;
     const char *text = opt.count ? opt.args[0] : input;
     bool ok = opt.command == TRAIN ? train(&opt, text) : run_model(&opt, text, argv[0]);
     free(input);

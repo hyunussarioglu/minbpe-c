@@ -32,13 +32,14 @@ printf 'aaabdaaabac' | ./bin/minbpe train --type basic --vocab-size 259 --output
 ## Command line
 
 Run `./bin/minbpe --help` for syntax. Put options before positional arguments.
-All three commands read standard input when you omit the input or pass
+All commands read standard input when you omit the input or pass
 `--input -`. Use `--input FILE` to read a file, including its final newline.
 
 | Command | Options and defaults | Result |
 | --- | --- | --- |
 | `train` | `--type regex` or `--type basic`, `--vocab-size 512`, `--output tokenizer` | Writes `tokenizer.model` and a readable `tokenizer.vocab`. Use `--force` to replace existing files. |
 | `encode` | `--model gpt4` or a model path, `--allowed-special none`, optional quoted text | Prints space-separated decimal IDs on one line. Use `--` before text starting with a dash. |
+| `count` | Same model, special-token and input options as `encode` | Prints the number of token IDs. |
 | `decode` | `--model gpt4` or a model path, optional list of decimal IDs | Reads whitespace-separated IDs and writes the exact bytes, including any NULs, with no added newline. |
 
 Training accepts a target of 256 to 131,072 tokens and stops early if no
@@ -56,7 +57,27 @@ text, `none_raise` fails on a match and `all` emits their reserved IDs.
 cmp tests/taylorswift.txt restored.txt
 ```
 
-The CLI buffers input in memory. Input cannot contain a NUL byte. Regex and
+Add `--lines` to `encode`, `decode` or `count` to process independent records
+from standard input or `--input FILE` with a single model load.
+
+```sh
+printf 'hello world\nhello\n' | ./bin/minbpe count --lines
+# 2
+# 1
+./bin/minbpe encode --lines --input prompts.txt > tokens.txt
+./bin/minbpe decode --lines --input tokens.txt
+```
+
+LF and CRLF delimit input records. Blank lines are empty records, and a
+final line without LF is processed too. `encode` writes one ID list per
+record and `count` writes one count per record. `decode` writes each decoded
+record followed by LF. A decoded record can itself contain newline bytes.
+Each line is tokenized independently, so adding per-line counts can differ
+from encoding and counting the entire file. Line mode buffers at most one
+input record at a time. If a record fails, earlier output may already have
+been written and the diagnostic identifies the input line.
+
+Without `--lines`, the CLI buffers the full input in memory. Input cannot contain a NUL byte. Regex and
 GPT-4 require valid UTF-8. Diagnostics go to standard error. Exit status is
 zero on success, 2 for invalid arguments and 1 for processing failures.
 
