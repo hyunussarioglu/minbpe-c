@@ -35,7 +35,7 @@ byte. For example, `é` (U+00E9) is one Unicode code point but takes two
 UTF-8 bytes, `0xC3` and `0xA9`. A token can hold just part of a character.
 
 - **Basic** treats the entire input as one chunk. Any adjacent bytes can pair.
-- **Regex** uses [`visit_chunks`](minbpe/regex.c#L43) to split valid UTF-8
+- **Regex** uses [`visit_chunks`](minbpe/regex.c#L84) to split valid UTF-8
   with PCRE2. The pattern `[a-z]+` splits `ab--cd` into `ab`, `--`, and `cd`.
   The unmatched gap survives as its own chunk. Training pools counts across
   chunks, but a pair can never cross a boundary. The two hyphens can merge
@@ -45,7 +45,13 @@ UTF-8 bytes, `0xC3` and `0xA9`. A token can hold just part of a character.
   maps each byte to a starting ID. A space (byte 32) becomes ID 220.
   The first merge combines two spaces into ID 256.
 
-For Regex and GPT-4, [`regex_encode`](minbpe/regex.c#L215) handles registered
+Regex and GPT-4 tokenizers keep the compiled PCRE2 pattern with the model.
+Encoding and training reuse that code and allocate separate match data for
+each call. The built-in pattern uses PCRE2's just-in-time compiler when
+available. Custom patterns use the interpreter. Each new subject, including
+the text after a special token, starts with UTF-8 validation.
+
+For Regex and GPT-4, [`regex_encode`](minbpe/regex.c#L267) handles registered
 special tokens before splitting ordinary text. `"all"` emits the longest
 match at each position as one explicit ID. `"none"` treats the spelling as
 ordinary text. `"none_raise"` rejects input containing a registered special.
@@ -109,10 +115,10 @@ minbpe v1
 
 Models with specials list one name and ID per line after the count. The
 companion `.vocab` file is for inspection. Loading the `.model` rebuilds the
-[pair index and expanded vocabulary](minbpe/base.c#L282). Each merge
+[pair index and expanded vocabulary](minbpe/base.c#L283). Each merge
 concatenates its children's bytes once, so ID 258 already contains `aaab`.
 
-[`decode_ids`](minbpe/base.c#L374) validates the IDs, measures the output,
+[`decode_ids`](minbpe/base.c#L380) validates the IDs, measures the output,
 then copies each entry into one buffer. GPT-4 reverses the byte permutation
 for ordinary tokens and copies special tokens literally. Joining the five
 entries in our example recovers `aaabdaaabac`.

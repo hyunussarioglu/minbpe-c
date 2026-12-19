@@ -6,6 +6,9 @@
   `encode`.
 - Process independent lines with `encode --lines`, `decode --lines` and
   `count --lines`, loading the model once per invocation.
+- Reuse compiled PCRE2 patterns for encoding and training. The built-in
+  pattern uses JIT when available. Rebuild C applications against the new
+  headers because `Tokenizer` now owns a compiled pattern pointer.
 
 ## 1.0.0
 

@@ -344,27 +344,28 @@ static bool run_model(const Options *opt, const char *text, const char *argv0) {
     bool bundled = !strcmp(opt->model, "gpt4");
     char *path = bundled ? bundled_model(argv0) : NULL;
     const char *model = bundled ? path : opt->model;
-    RegexTokenizer *tok = regex_tokenizer_create(NULL);
-    bool ok = tok && model && tokenizer_load(&tok->base, model);
+    /* Load directly so only the model's own split pattern is compiled. */
+    RegexTokenizer tok = {0};
+    bool ok = model && tokenizer_load(&tok.base, model);
     int shuffle[256], inverse[256];
-    bool shuffled = bundled || (ok && cl100k_specials_present(&tok->base));
+    bool shuffled = bundled || (ok && cl100k_specials_present(&tok.base));
     if (ok && shuffled) {
         size_t len = strlen(model);
         if (len >= 6 && !strcmp(model + len - 6, ".model")) len -= 6;
         char *table = with_suffix(model, len, ".byteshuffle");
-        ok = table && cl100k_load_shuffle(&tok->base, table, shuffle, inverse);
+        ok = table && cl100k_load_shuffle(&tok.base, table, shuffle, inverse);
         free(table);
     }
     if (!ok) {
         fprintf(stderr, "minbpe: cannot load '%s'%s\n", model ? model : opt->model,
                 shuffled ? " and its .byteshuffle table (check MINBPE_MODEL_DIR)" : "");
     } else if (opt->lines) {
-        ok = process_lines(tok, shuffled ? shuffle : NULL, shuffled ? inverse : NULL, opt);
+        ok = process_lines(&tok, shuffled ? shuffle : NULL, shuffled ? inverse : NULL, opt);
     } else {
-        ok = process_record(tok, shuffled ? shuffle : NULL, shuffled ? inverse : NULL, opt, text);
+        ok = process_record(&tok, shuffled ? shuffle : NULL, shuffled ? inverse : NULL, opt, text);
     }
     free(path);
-    regex_tokenizer_destroy(tok);
+    tokenizer_clear(&tok.base);
     return ok;
 }
 

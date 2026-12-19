@@ -503,6 +503,58 @@ static int test_custom_pattern_and_spaced_token(void) {
     return TEST_PASSED;
 }
 
+static bool check_model_load(Tokenizer *tok, const char *model, bool expected) {
+    const char *path = "test_tokenizer_tmp_fixture.model";
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    int rc = fputs(model, f);
+    bool ok = fclose(f) == 0 && rc >= 0 && tokenizer_load(tok, path) == expected;
+    remove(path);
+    return ok;
+}
+
+/* Both models know the "ab" merge. Only a regex boundary can prevent it. */
+static bool encodes_ab(RegexTokenizer *tok, bool merged) {
+    size_t n;
+    int *ids = regex_tokenizer_encode(tok, "ab", "none", &n);
+    bool ok = ids && (merged ? n == 1 && ids[0] == 256
+                             : n == 2 && ids[0] == 'a' && ids[1] == 'b');
+    free(ids);
+    return ok;
+}
+
+static int test_pattern_changes(void) {
+    RegexTokenizer *tok = regex_tokenizer_create(".+");
+    ASSERT(tok && regex_tokenizer_train(tok, "ab", 257, false), "Training failed");
+    ASSERT(encodes_ab(tok, true), "Expected trained merge");
+
+    ASSERT(check_model_load(&tok->base, "minbpe v1\n.\n0\n97 98\n", true), "Load failed");
+    ASSERT(encodes_ab(tok, false), "Loaded pattern did not split the pair");
+    ASSERT(check_model_load(&tok->base, "minbpe v1\n.+\n0\n256 98\n", false), "Bad merge accepted");
+    ASSERT(encodes_ab(tok, false), "Failed load replaced the active pattern");
+    ASSERT(check_model_load(&tok->base, "minbpe v1\n(a)(b)\n0\n97 98\n", true), "Reload failed");
+    ASSERT(encodes_ab(tok, true), "Reloaded pattern did not allow the merge");
+    ASSERT(check_model_load(&tok->base, "minbpe v1\n[\n0\n97 98\n", false), "Bad pattern accepted");
+    ASSERT(encodes_ab(tok, true), "Invalid regex changed the active model");
+
+    strcpy(tok->base.pattern, ".");
+    ASSERT(encodes_ab(tok, false), "Ignored direct pattern edit");
+    strcpy(tok->base.pattern, "[");
+    size_t n = 99;
+    ASSERT(!regex_tokenizer_encode(tok, "ab", "none", &n) && !n, "Used stale pattern for encoding");
+    ASSERT(!regex_tokenizer_train(tok, "ab", 257, false), "Used stale pattern for training");
+    memset(tok->base.pattern, 'a', sizeof(tok->base.pattern));
+    ASSERT(!regex_tokenizer_encode(tok, "ab", "none", &n) && !n, "Accepted unterminated pattern");
+    ASSERT(!tokenizer_save(&tok->base, "test_tokenizer_tmp_fixture"), "Saved unterminated pattern");
+    strcpy(tok->base.pattern, ".+");
+    ASSERT(encodes_ab(tok, true), "Could not recover after invalid pattern");
+    strcpy(tok->base.pattern, ".");
+    ASSERT(regex_tokenizer_train(tok, "ab", 257, false) && !tok->base.num_merges,
+           "Retraining ignored updated pattern");
+    regex_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
 static int test_invalid_models(void) {
     const char *bad_models[] = {
         "minbpe v1\n",                     /* missing pattern and count */
@@ -517,18 +569,13 @@ static int test_invalid_models(void) {
     };
     BasicTokenizer *tok = basic_tokenizer_create();
     ASSERT(tok && basic_tokenizer_train(tok, "aa", 257, false), "Setup failed");
-    const char *path = "test_tokenizer_tmp_bad.model";
     for (size_t i = 0; i < ARRAY_SIZE(bad_models); i++) {
-        FILE *f = fopen(path, "wb");
-        ASSERT(f, "Failed to create test model");
-        int rc = fputs(bad_models[i], f);
-        ASSERT(fclose(f) == 0 && rc >= 0, "Failed to write test model");
-        bool loaded = tokenizer_load(&tok->base, path);
-        remove(path);
-        if (loaded) fprintf(stderr, "Unexpectedly accepted model %zu\n", i);
-        ASSERT(!loaded, "Accepted invalid model");
+        bool ok = check_model_load(&tok->base, bad_models[i], false);
+        if (!ok) fprintf(stderr, "Invalid model case %zu failed\n", i);
+        ASSERT(ok, "Expected rejection of invalid model");
     }
     /* Repeated doublings quickly exceed the expanded vocabulary budget. */
+    const char *path = "test_tokenizer_tmp_bad.model";
     FILE *large = fopen(path, "wb");
     ASSERT(large, "Failed to create oversized model");
     fputs("minbpe v1\n\n0\n97 97\n", large);
@@ -582,6 +629,8 @@ static int test_input_validation(void) {
     int special_ids[] = {256, 257};
     ASSERT(regex_tokenizer_register_special_tokens(tok, specials, special_ids, 2),
            "Registration failed after rejected update");
+    ids = regex_tokenizer_encode(tok, "valid prefix<x>\xFF", "all", &n);
+    ASSERT(!ids && !n, "Skipped UTF-8 validation after special token");
     ASSERT(!regex_tokenizer_train(tok, "aa", 257, false), "Merge overwrote registered special");
     ids = regex_tokenizer_encode(tok, "<x>!<x>", "all", &n);
     int expected[] = {257, 256};
@@ -714,6 +763,7 @@ test_case test_cases[] = {
     {"test_retraining", test_retraining},
     {"test_overlap_and_tie_breaking", test_overlap_and_tie_breaking},
     {"test_custom_pattern_and_spaced_token", test_custom_pattern_and_spaced_token},
+    {"test_pattern_changes", test_pattern_changes},
     {"test_input_validation", test_input_validation},
     {"test_invalid_models", test_invalid_models},
     {"test_gpt4_load_failure", test_gpt4_load_failure},

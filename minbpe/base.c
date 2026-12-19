@@ -225,6 +225,7 @@ VocabEntry *vocab_find_by_idx(Tokenizer *tok, int idx) {
 }
 
 void tokenizer_clear(Tokenizer *tok) {
+    regex_free_pattern(tok->compiled_pattern);
     free(tok->vocab);
     free(tok->vocab_bytes);
     free(tok->merge_index);
@@ -361,7 +362,12 @@ bool tokenizer_fit(Tokenizer *tok, const char *text, const size_t *ends,
            tok->num_special_tokens * sizeof(*tok->special_tokens));
     bool ok = tokenizer_train_chunks(next, text, ends, num_chunks, vocab_size, verbose)
               && tokenizer_build_vocab(next);
-    if (ok) tokenizer_swap(tok, next);
+    if (ok) {
+        /* Retraining changes the merges but keeps the same split pattern. */
+        next->compiled_pattern = tok->compiled_pattern;
+        tok->compiled_pattern = NULL;
+        tokenizer_swap(tok, next);
+    }
     tokenizer_destroy(next);
     return ok;
 }

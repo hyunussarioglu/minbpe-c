@@ -86,6 +86,9 @@ typedef struct {
     /* Open-addressed pair -> token ID index. Zero marks an empty slot. */
     int *merge_index;
     size_t index_capacity;
+
+    /* Owned, immutable PCRE2 pattern for regex-based tokenizers. */
+    struct MinbpePattern *compiled_pattern;
 } Tokenizer;
 
 /* Function prototypes */

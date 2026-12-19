@@ -5,6 +5,8 @@
 #include "regex.h"
 
 /* Helpers shared by training, loading and the concrete tokenizers. */
+bool regex_prepare_pattern(Tokenizer *tok);
+void regex_free_pattern(struct MinbpePattern *pattern);
 bool tokenizer_save_new(Tokenizer *tok, const char *file_prefix);
 bool cl100k_specials_present(Tokenizer *base);
 bool cl100k_load_shuffle(Tokenizer *base, const char *path, int shuffle[256], int inverse[256]);
