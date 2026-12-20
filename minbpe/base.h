@@ -91,7 +91,50 @@ typedef struct {
     struct MinbpePattern *compiled_pattern;
 } Tokenizer;
 
-/* Function prototypes */
+/* Per-call results for the length-aware and batch API. */
+typedef enum {
+    MINBPE_OK = 0,
+    MINBPE_INVALID_ARGUMENT,
+    MINBPE_INVALID_UTF8,
+    MINBPE_INVALID_SPECIAL_MODE,
+    MINBPE_DISALLOWED_SPECIAL,
+    MINBPE_UNKNOWN_ID,
+    MINBPE_MODEL_NOT_LOADED,
+    MINBPE_REGEX_ERROR,
+    MINBPE_OVERFLOW,
+    MINBPE_OUT_OF_MEMORY
+} MinbpeStatus;
+
+/* Returns a static message. No global error state is used. */
+const char *minbpe_status_string(MinbpeStatus status);
+
+/* A borrowed span of len bytes. Embedded NUL bytes are ordinary data. */
+typedef struct {
+    const char *data;
+    size_t len;
+} MinbpeText;
+
+/* Row i occupies ids[offsets[i]..offsets[i+1]). offsets has count + 1
+ * entries, starting at zero. offsets[count] is the total number of IDs. */
+typedef struct {
+    int *ids;
+    size_t *offsets;
+    size_t count;
+} MinbpeBatch;
+
+/* Release both arrays and reset the batch. Safe on NULL or a zeroed batch. */
+void minbpe_batch_free(MinbpeBatch *batch);
+
+/* Contracts for *_encode_n, *_decode_n and *_encode_batch in the tokenizer headers:
+ * - Input pointers may be NULL only for zero lengths. Lengths count bytes for
+ *   text and elements for IDs. No input terminator is required.
+ * - Scalar results belong to the caller. Use free() even for empty results.
+ *   Decoded text includes an extra trailing NUL excluded from its byte count.
+ * - Batch inputs are independent. Free a successful result before reusing it.
+ *   Optional failed_index receives the zero-based failing row, or SIZE_MAX on
+ *   success or a batch-wide error. All other output pointers are required.
+ * - Failures clear the supplied result pointers and lengths or batch fields.
+ */
 
 /* Helper functions */
 char* read_file(const char *filename);

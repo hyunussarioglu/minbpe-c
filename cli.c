@@ -22,7 +22,8 @@ typedef enum { TRAIN, ENCODE, DECODE, COUNT } Command;
 
 typedef struct {
     Command command;
-    const char *input, *model, *special, *prefix;
+    const char *input, *model, *prefix;
+    EncodeMode mode;
     bool basic, force, lines;
     int size, count;
     char **args;
@@ -93,9 +94,8 @@ static bool parse_options(Options *opt, int argc, char **argv) {
         } else if (!strcmp(key, "--model")) opt->model = value;
         else if ((opt->command == ENCODE || opt->command == COUNT) &&
                  !strcmp(key, "--allowed-special")) {
-            if (strcmp(value, "none") && strcmp(value, "none_raise") && strcmp(value, "all"))
-                return false;
-            opt->special = value;
+            opt->mode = regex_encode_mode(value);
+            if (opt->mode == ENCODE_INVALID) return false;
         } else return false;
     }
     opt->args = argv + i;
@@ -104,7 +104,7 @@ static bool parse_options(Options *opt, int argc, char **argv) {
     return opt->command == DECODE || opt->count <= 1;
 }
 
-/* The library operates on a complete C string. Pipes need not be seekable. */
+/* The CLI reads a complete C string. Pipes need not be seekable. */
 static char *read_input(const char *path) {
     bool use_stdin = !path || !strcmp(path, "-");
     FILE *in = use_stdin ? stdin : fopen(path, "rb");
@@ -169,11 +169,12 @@ static bool train(const Options *opt, const char *text) {
 static bool encode(RegexTokenizer *tok, const int *shuffle, const char *text,
                    const Options *opt) {
     size_t n;
-    int *ids = (tok->base.pattern[0] || tok->base.num_special_tokens) ?
-        regex_encode(tok, text, opt->special, shuffle, &n) :
-        regex_encode_chunk(tok, (const uint8_t *)text, strlen(text), &n);
-    if (!ids) {
-        fprintf(stderr, "minbpe: encoding failed, check input encoding and special token policy\n");
+    bool split = tok->base.pattern[0] || tok->base.num_special_tokens;
+    EncodeSpec spec = {&tok->base, shuffle, split ? opt->mode : ENCODE_BYTES};
+    int *ids;
+    MinbpeStatus status = minbpe_encode_text(spec, text, strlen(text), &ids, &n);
+    if (status != MINBPE_OK) {
+        fprintf(stderr, "minbpe: %s\n", minbpe_status_string(status));
         return false;
     }
     bool ok = true;
@@ -224,10 +225,11 @@ static bool decode(Tokenizer *base, const int *inverse, const Options *opt, cons
         }
     }
     size_t len;
-    char *bytes = decode_ids(base, ids, n, inverse, &len);
+    char *bytes;
+    MinbpeStatus status = decode_ids(base, ids, n, inverse, &bytes, &len);
     free(ids);
-    if (!bytes) {
-        fprintf(stderr, "minbpe: decoding failed, check token IDs for this model\n");
+    if (status != MINBPE_OK) {
+        fprintf(stderr, "minbpe: %s\n", minbpe_status_string(status));
         return false;
     }
     bool ok = fwrite(bytes, 1, len, stdout) == len;
@@ -385,7 +387,7 @@ int main(int argc, char **argv) {
         usage(stdout);
         return 0;
     }
-    Options opt = {.model = "gpt4", .special = "none", .prefix = "tokenizer", .size = 512};
+    Options opt = {.model = "gpt4", .mode = ENCODE_ORDINARY, .prefix = "tokenizer", .size = 512};
     if (argc < 2 || !parse_options(&opt, argc, argv)) {
         fprintf(stderr, "minbpe: invalid command or arguments\n");
         usage(stderr);

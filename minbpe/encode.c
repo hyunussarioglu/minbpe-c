@@ -2,6 +2,7 @@
 #include "internal.h"
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int merge_rank(const Tokenizer *tok, int left, int right) {
     size_t slot = pair_slot(tok->merges, tok->merge_index, tok->index_capacity,
@@ -153,4 +154,96 @@ size_t encode_chunk(const Tokenizer *tok, const uint8_t *bytes, size_t n,
         n = written;
     }
     return n;
+}
+
+/* Each row starts a fresh BPE sequence. One byte can produce at most one
+ * ID, so all rows fit in a single allocation without intermediate copies. */
+static MinbpeStatus encode_records(EncodeSpec spec, const MinbpeText *inputs,
+                                   MinbpeBatch *batch, size_t *failed_index) {
+    if (!spec.base || (batch->count && !inputs)) return MINBPE_INVALID_ARGUMENT;
+    if (spec.mode == ENCODE_INVALID) return MINBPE_INVALID_SPECIAL_MODE;
+    if (batch->count > SIZE_MAX / sizeof(*inputs) || batch->count >= SIZE_MAX / sizeof(size_t))
+        return MINBPE_OVERFLOW;
+    if (spec.shuffle && !spec.base->num_merges) return MINBPE_MODEL_NOT_LOADED;
+
+    size_t total = 0;
+    for (size_t i = 0; i < batch->count; i++) {
+        if (!inputs[i].data && inputs[i].len) {
+            if (failed_index) *failed_index = i;
+            return MINBPE_INVALID_ARGUMENT;
+        }
+        if (inputs[i].len > SIZE_MAX / sizeof(int) - total) {
+            if (failed_index) *failed_index = i;
+            return MINBPE_OVERFLOW;
+        }
+        total += inputs[i].len;
+    }
+    /* Scalar calls supply two offsets on the stack. */
+    if (!batch->offsets) {
+        batch->offsets = malloc((batch->count + 1) * sizeof(size_t));
+        if (!batch->offsets) return MINBPE_OUT_OF_MEMORY;
+    }
+    batch->ids = malloc((total ? total : 1) * sizeof(int));
+    if (!batch->ids) return MINBPE_OUT_OF_MEMORY;
+    batch->offsets[0] = 0;
+    if (spec.mode != ENCODE_BYTES) return regex_encode_into(spec, inputs, batch, failed_index);
+
+    for (size_t i = 0; i < batch->count; i++) {
+        size_t start = batch->offsets[i];
+        size_t n = encode_chunk(spec.base, (const uint8_t *)inputs[i].data, inputs[i].len,
+                                NULL, batch->ids + start);
+        batch->offsets[i + 1] = start + n;
+    }
+    return MINBPE_OK;
+}
+
+int *minbpe_encode_string(EncodeSpec spec, const char *text, size_t *out_len) {
+    if (!out_len) return NULL;
+    *out_len = 0;
+    if (!spec.base || !text) return NULL;
+    int *ids;
+    minbpe_encode_text(spec, text, strlen(text), &ids, out_len);
+    return ids;
+}
+
+MinbpeStatus minbpe_encode_text(EncodeSpec spec, const char *text, size_t len,
+                                int **out_ids, size_t *out_len) {
+    if (out_ids) *out_ids = NULL;
+    if (out_len) *out_len = 0;
+    if (!out_ids || !out_len) return MINBPE_INVALID_ARGUMENT;
+
+    const MinbpeText input = {text, len};
+    size_t offsets[2];
+    MinbpeBatch batch = {.offsets = offsets, .count = 1};
+    MinbpeStatus status = encode_records(spec, &input, &batch, NULL);
+    if (status != MINBPE_OK) {
+        free(batch.ids);
+        return status;
+    }
+    *out_ids = batch.ids;
+    *out_len = offsets[1];
+    return MINBPE_OK;
+}
+
+MinbpeStatus minbpe_encode_batch(EncodeSpec spec, const MinbpeText *inputs, size_t count,
+                                 MinbpeBatch *out, size_t *failed_index) {
+    if (failed_index) *failed_index = SIZE_MAX;
+    if (!out) return MINBPE_INVALID_ARGUMENT;
+    *out = (MinbpeBatch){0};
+
+    MinbpeBatch batch = {.count = count};
+    MinbpeStatus status = encode_records(spec, inputs, &batch, failed_index);
+    if (status != MINBPE_OK) {
+        minbpe_batch_free(&batch);
+        return status;
+    }
+    *out = batch;
+    return MINBPE_OK;
+}
+
+void minbpe_batch_free(MinbpeBatch *batch) {
+    if (!batch) return;
+    free(batch->ids);
+    free(batch->offsets);
+    *batch = (MinbpeBatch){0};
 }

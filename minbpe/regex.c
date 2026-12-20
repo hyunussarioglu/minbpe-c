@@ -37,6 +37,21 @@ bool regex_pattern_valid(const char *pattern) {
     return true;
 }
 
+/* A matched special skips the ordinary UTF-8 check. Validate its spelling
+ * once when building the vocabulary, treating metacharacters literally. */
+bool regex_special_valid(const char *name) {
+    if (!*name || strpbrk(name, "\r\n")) return false;
+    while (*name && (unsigned char)*name < 128) name++;
+    if (!*name) return true;
+    int error;
+    PCRE2_SIZE offset;
+    pcre2_code *literal = pcre2_compile((PCRE2_SPTR)name, PCRE2_ZERO_TERMINATED,
+                                        PCRE2_UTF | PCRE2_LITERAL, &error, &offset, NULL);
+    if (!literal) return false;
+    pcre2_code_free(literal);
+    return true;
+}
+
 struct MinbpePattern {
     pcre2_code *code;
     char source[MAX_PATTERN_LENGTH];
@@ -79,10 +94,10 @@ bool regex_prepare_pattern(Tokenizer *tok) {
 }
 
 /* Both encoding and training visit slices of the original input. */
-typedef bool (*ChunkVisitor)(const char *text, size_t len, void *context);
+typedef MinbpeStatus (*ChunkVisitor)(const char *text, size_t len, void *context);
 
-static bool visit_chunks(const char *text, size_t len, const pcre2_code *re,
-                         pcre2_match_data *data, ChunkVisitor visit, void *context) {
+static MinbpeStatus visit_chunks(const char *text, size_t len, const pcre2_code *re,
+                                 pcre2_match_data *data, ChunkVisitor visit, void *context) {
     size_t pos = 0;
     uint32_t options = PCRE2_NOTEMPTY;
     while (pos < len) {
@@ -93,18 +108,25 @@ static bool visit_chunks(const char *text, size_t len, const pcre2_code *re,
             rc = pcre2_match(re, (PCRE2_SPTR)text, len, pos, options, data, NULL);
         }
         if (rc == PCRE2_ERROR_NOMATCH) return visit(text + pos, len - pos, context);
-        if (rc < 0) return false;
+        if (rc <= PCRE2_ERROR_UTF8_ERR1 && rc >= PCRE2_ERROR_UTF8_ERR21)
+            return MINBPE_INVALID_UTF8;
+        if (rc == PCRE2_ERROR_NOMEMORY) return MINBPE_OUT_OF_MEMORY;
+        if (rc < 0) return MINBPE_REGEX_ERROR;
         /* The first successful match validated the entire immutable subject.
          * Following offsets come from this same UTF-aware pattern. */
         options |= PCRE2_NO_UTF_CHECK;
         PCRE2_SIZE *range = pcre2_get_ovector_pointer(data);
         size_t start = range[0], end = range[1];
-        if (start < pos || end <= start || end > len) return false;
-        if (start > pos && !visit(text + pos, start - pos, context)) return false;
-        if (!visit(text + start, end - start, context)) return false;
+        if (start < pos || end <= start || end > len) return MINBPE_REGEX_ERROR;
+        if (start > pos) {
+            MinbpeStatus gap = visit(text + pos, start - pos, context);
+            if (gap != MINBPE_OK) return gap;
+        }
+        MinbpeStatus status = visit(text + start, end - start, context);
+        if (status != MINBPE_OK) return status;
         pos = end;
     }
-    return true;
+    return MINBPE_OK;
 }
 
 /* Adjacent spans cover the entire subject, including unmatched text.
@@ -115,23 +137,23 @@ typedef struct {
     size_t count, capacity;
 } Boundaries;
 
-static bool record_end(const char *text, size_t len, void *context) {
+static MinbpeStatus record_end(const char *text, size_t len, void *context) {
     Boundaries *chunks = context;
     if (chunks->count == chunks->capacity) {
-        if (chunks->capacity > SIZE_MAX / 2 / sizeof(size_t)) return false;
+        if (chunks->capacity > SIZE_MAX / 2 / sizeof(size_t)) return MINBPE_OVERFLOW;
         size_t capacity = chunks->capacity ? chunks->capacity * 2 : 64;
         size_t *ends = realloc(chunks->ends, capacity * sizeof(*ends));
-        if (!ends) return false;
+        if (!ends) return MINBPE_OUT_OF_MEMORY;
         chunks->ends = ends;
         chunks->capacity = capacity;
     }
     chunks->ends[chunks->count++] = (size_t)(text - chunks->start) + len;
-    return true;
+    return MINBPE_OK;
 }
 
 static bool split_boundaries(const char *text, const pcre2_code *re, Boundaries *chunks) {
     pcre2_match_data *data = pcre2_match_data_create_from_pattern(re, NULL);
-    bool ok = data && visit_chunks(text, strlen(text), re, data, record_end, chunks);
+    bool ok = data && visit_chunks(text, strlen(text), re, data, record_end, chunks) == MINBPE_OK;
     pcre2_match_data_free(data);
     return ok;
 }
@@ -225,38 +247,34 @@ bool regex_tokenizer_train(RegexTokenizer *tok, const char *text, size_t vocab_s
 }
 
 int *regex_encode_chunk(RegexTokenizer *tok, const uint8_t *bytes, size_t len, size_t *out_len) {
-    if (!out_len) return NULL;
-    *out_len = 0;
-    if (!tok || (len && !bytes)) return NULL;
-    int *ids = allocate_ids(len);
-    if (ids) *out_len = encode_chunk(&tok->base, bytes, len, NULL, ids);
+    EncodeSpec spec = {.base = tok ? &tok->base : NULL};
+    int *ids;
+    minbpe_encode_text(spec, (const char *)bytes, len, &ids, out_len);
     return ids;
 }
 
 typedef struct {
-    const Tokenizer *base;
-    const int *shuffle;
+    EncodeSpec spec;
     int *ids;
     size_t used;
 } Encoder;
 
-static bool append_ids(const char *text, size_t len, void *context) {
+static MinbpeStatus append_ids(const char *text, size_t len, void *context) {
     Encoder *enc = context;
-    enc->used += encode_chunk(enc->base, (const uint8_t *)text, len, enc->shuffle,
+    enc->used += encode_chunk(enc->spec.base, (const uint8_t *)text, len, enc->spec.shuffle,
                               enc->ids + enc->used);
-    return true;
+    return MINBPE_OK;
 }
 
-/* Literal specials split the subject before the regex. At a shared prefix,
- * prefer the longest registered token, independent of registration order. */
-static const SpecialToken *special_at(const Tokenizer *tok, const char *text) {
+/* Match only within this span, including for adjacent non-terminated rows. */
+static const SpecialToken *special_at(const Tokenizer *tok, const char *text, size_t remaining) {
     const SpecialToken *best = NULL;
     size_t longest = 0;
     for (size_t i = 0; i < tok->num_special_tokens; i++) {
         const SpecialToken *s = &tok->special_tokens[i];
         if (s->token[0] != *text) continue;
         size_t len = strlen(s->token);
-        if (len > longest && !strncmp(text, s->token, len)) {
+        if (len <= remaining && len > longest && !memcmp(text, s->token, len)) {
             longest = len;
             best = s;
         }
@@ -264,61 +282,92 @@ static const SpecialToken *special_at(const Tokenizer *tok, const char *text) {
     return best;
 }
 
-int *regex_encode(RegexTokenizer *tok, const char *text, const char *allowed_special,
-                  const int *shuffle, size_t *out_len) {
-    if (!out_len) return NULL;
-    *out_len = 0;
-    if (!tok || !text) return NULL;
-    if (!allowed_special) allowed_special = "none";
-    bool allow = !strcmp(allowed_special, "all");
-    bool reject = !strcmp(allowed_special, "none_raise");
-    if (!allow && !reject && strcmp(allowed_special, "none")) return NULL;
+EncodeMode regex_encode_mode(const char *allowed_special) {
+    if (!allowed_special || !strcmp(allowed_special, "none")) return ENCODE_ORDINARY;
+    if (!strcmp(allowed_special, "all")) return ENCODE_SPECIAL;
+    if (!strcmp(allowed_special, "none_raise")) return ENCODE_REJECT_SPECIAL;
+    return ENCODE_INVALID;
+}
 
-    /* Callers can edit the public pattern. Use a temporary on a mismatch
-     * so parallel encodes never replace each other's code or match state. */
-    const pcre2_code *re = cached_pattern(&tok->base);
-    pcre2_code *temporary = NULL;
-    if (!re) {
-        if (!memchr(tok->base.pattern, 0, sizeof(tok->base.pattern))) return NULL;
-        temporary = compile_pattern(tok->base.pattern);
-        if (!temporary) return NULL;
-        re = temporary;
-    }
-    pcre2_match_data *data = pcre2_match_data_create_from_pattern(re, NULL);
-    size_t len = strlen(text);
-    Encoder enc = {&tok->base, shuffle, allocate_ids(len), 0};
-    bool ok = data && enc.ids;
+static MinbpeStatus encode_row(Encoder *enc, MinbpeText input, const pcre2_code *re,
+                               pcre2_match_data *data) {
+    if (!input.len) return MINBPE_OK;
+    const char *text = input.data;
     size_t start = 0;
-    if (ok && (allow || reject) && tok->base.num_special_tokens) {
-        for (size_t pos = 0; pos < len; ) {
-            const SpecialToken *s = special_at(&tok->base, text + pos);
+    if (enc->spec.mode != ENCODE_ORDINARY && enc->spec.base->num_special_tokens) {
+        for (size_t pos = 0; pos < input.len; ) {
+            const SpecialToken *s = special_at(enc->spec.base, text + pos, input.len - pos);
             if (!s) {
                 pos++;
                 continue;
             }
-            if (reject || !visit_chunks(text + start, pos - start, re, data, append_ids, &enc)) {
-                ok = false;
-                break;
-            }
-            enc.ids[enc.used++] = s->idx;
+            if (enc->spec.mode == ENCODE_REJECT_SPECIAL) return MINBPE_DISALLOWED_SPECIAL;
+            MinbpeStatus status = visit_chunks(text + start, pos - start, re, data, append_ids, enc);
+            if (status != MINBPE_OK) return status;
+            enc->ids[enc->used++] = s->idx;
             pos += strlen(s->token);
             start = pos;
         }
     }
-    if (ok) ok = visit_chunks(text + start, len - start, re, data, append_ids, &enc);
+    return visit_chunks(text + start, input.len - start, re, data, append_ids, enc);
+}
+
+MinbpeStatus regex_encode_into(EncodeSpec spec, const MinbpeText *inputs,
+                               MinbpeBatch *batch, size_t *failed_index) {
+    /* Callers can edit the public pattern. Use a temporary on a mismatch
+     * so parallel encodes never replace each other's code or match state. */
+    const pcre2_code *re = cached_pattern(spec.base);
+    pcre2_code *temporary = NULL;
+    if (!re) {
+        if (!memchr(spec.base->pattern, 0, sizeof(spec.base->pattern))) return MINBPE_REGEX_ERROR;
+        temporary = compile_pattern(spec.base->pattern);
+        if (!temporary) return MINBPE_REGEX_ERROR;
+        re = temporary;
+    }
+
+    /* Match data belongs to this call. Each row starts with a new subject
+     * and fresh UTF-8 validation, even when the previous row was valid. */
+    pcre2_match_data *data = pcre2_match_data_create_from_pattern(re, NULL);
+    MinbpeStatus status = data ? MINBPE_OK : MINBPE_OUT_OF_MEMORY;
+    Encoder enc = {spec, batch->ids, 0};
+    for (size_t i = 0; data && i < batch->count; i++) {
+        status = encode_row(&enc, inputs[i], re, data);
+        if (status != MINBPE_OK) {
+            if (failed_index) *failed_index = i;
+            break;
+        }
+        batch->offsets[i + 1] = enc.used;
+    }
     pcre2_match_data_free(data);
     pcre2_code_free(temporary);
-    if (!ok) {
-        free(enc.ids);
-        return NULL;
-    }
-    *out_len = enc.used;
-    return enc.ids;
+    return status;
+}
+
+static EncodeSpec regex_spec(const RegexTokenizer *tok, const char *allowed_special) {
+    return (EncodeSpec){
+        .base = tok ? &tok->base : NULL,
+        .mode = regex_encode_mode(allowed_special)
+    };
+}
+
+MinbpeStatus regex_tokenizer_encode_n(const RegexTokenizer *tok, const char *text, size_t len,
+    const char *allowed_special, int **out_ids, size_t *out_len) {
+    return minbpe_encode_text(regex_spec(tok, allowed_special), text, len, out_ids, out_len);
+}
+
+MinbpeStatus regex_tokenizer_encode_batch(const RegexTokenizer *tok, const MinbpeText *inputs,
+    size_t count, const char *allowed_special, MinbpeBatch *out, size_t *failed_index) {
+    return minbpe_encode_batch(regex_spec(tok, allowed_special), inputs, count, out, failed_index);
+}
+
+MinbpeStatus regex_tokenizer_decode_n(const RegexTokenizer *tok, const int *ids, size_t count,
+    char **out_text, size_t *out_len) {
+    return decode_ids(tok ? &tok->base : NULL, ids, count, NULL, out_text, out_len);
 }
 
 int *regex_tokenizer_encode(RegexTokenizer *tok, const char *text, const char *allowed_special,
                             size_t *out_len) {
-    return regex_encode(tok, text, allowed_special, NULL, out_len);
+    return minbpe_encode_string(regex_spec(tok, allowed_special), text, out_len);
 }
 
 int *regex_tokenizer_encode_ordinary(RegexTokenizer *tok, const char *text, size_t *out_len) {
@@ -330,5 +379,8 @@ int *regex_tokenizer_encode_with_specials(RegexTokenizer *tok, const char *text,
 }
 
 char *regex_tokenizer_decode(RegexTokenizer *tok, const int *ids, size_t n) {
-    return tok ? decode_ids(&tok->base, ids, n, NULL, NULL) : NULL;
+    char *text;
+    size_t len;
+    regex_tokenizer_decode_n(tok, ids, n, &text, &len);
+    return text;
 }

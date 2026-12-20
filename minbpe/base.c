@@ -214,7 +214,7 @@ void replace_control_characters(const char *s, char *out, size_t size) {
     render_token((const uint8_t *)s, strlen(s), out, size);
 }
 
-VocabEntry *vocab_find_by_idx(Tokenizer *tok, int idx) {
+static VocabEntry *find_entry(const Tokenizer *tok, int idx) {
     if (idx < 0) return NULL;
     size_t regular = 256 + tok->num_merges;
     if ((size_t)idx < regular && (size_t)idx < tok->vocab_size) return &tok->vocab[idx];
@@ -222,6 +222,10 @@ VocabEntry *vocab_find_by_idx(Tokenizer *tok, int idx) {
         if (tok->vocab[i].idx == idx) return &tok->vocab[i];
     }
     return NULL;
+}
+
+VocabEntry *vocab_find_by_idx(Tokenizer *tok, int idx) {
+    return find_entry(tok, idx);
 }
 
 void tokenizer_clear(Tokenizer *tok) {
@@ -269,8 +273,8 @@ void tokenizer_swap(Tokenizer *a, Tokenizer *b) {
 static bool specials_valid(const Tokenizer *tok) {
     for (size_t i = 0; i < tok->num_special_tokens; i++) {
         const SpecialToken *s = &tok->special_tokens[i];
-        if (s->idx < (int)(256 + tok->num_merges) || !s->token[0] ||
-            strpbrk(s->token, "\r\n")) return false;
+        if (s->idx < (int)(256 + tok->num_merges) || !regex_special_valid(s->token))
+            return false;
         for (size_t j = 0; j < i; j++) {
             const SpecialToken *prev = &tok->special_tokens[j];
             if (s->idx == prev->idx || !strcmp(s->token, prev->token)) return false;
@@ -372,25 +376,25 @@ bool tokenizer_fit(Tokenizer *tok, const char *text, const size_t *ends,
     return ok;
 }
 
-int *allocate_ids(size_t len) {
-    if (len > SIZE_MAX / sizeof(int)) return NULL;
-    return malloc((len ? len : 1) * sizeof(int));
-}
-
-char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse,
-                 size_t *out_len) {
-    if (!tok || (n && !ids)) return NULL;
+MinbpeStatus decode_ids(const Tokenizer *tok, const int *ids, size_t n, const int *inverse,
+                        char **out_text, size_t *out_len) {
+    if (out_text) *out_text = NULL;
+    if (out_len) *out_len = 0;
+    if (!tok || (n && !ids) || !out_text || !out_len) return MINBPE_INVALID_ARGUMENT;
+    if (inverse && !tok->num_merges) return MINBPE_MODEL_NOT_LOADED;
+    if (n > SIZE_MAX / sizeof(*ids)) return MINBPE_OVERFLOW;
     size_t len = 0;
     for (size_t i = 0; i < n; i++) {
-        const VocabEntry *entry = vocab_find_by_idx(tok, ids[i]);
-        if (!entry || entry->length >= SIZE_MAX - len) return NULL;
+        const VocabEntry *entry = find_entry(tok, ids[i]);
+        if (!entry) return MINBPE_UNKNOWN_ID;
+        if (entry->length >= SIZE_MAX - len) return MINBPE_OVERFLOW;
         len += entry->length;
     }
     char *out = malloc(len + 1);
-    if (!out) return NULL;
+    if (!out) return MINBPE_OUT_OF_MEMORY;
     size_t pos = 0;
     for (size_t i = 0; i < n; i++) {
-        const VocabEntry *entry = vocab_find_by_idx(tok, ids[i]);
+        const VocabEntry *entry = find_entry(tok, ids[i]);
         /* Specials are already literal text, never shuffled byte IDs. */
         if (inverse && (size_t)ids[i] < 256 + tok->num_merges) {
             for (size_t j = 0; j < entry->length; j++)
@@ -401,6 +405,23 @@ char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse,
         }
     }
     out[pos] = '\0';
-    if (out_len) *out_len = pos;
-    return out;
+    *out_text = out;
+    *out_len = pos;
+    return MINBPE_OK;
+}
+
+const char *minbpe_status_string(MinbpeStatus status) {
+    switch (status) {
+        case MINBPE_OK: return "success";
+        case MINBPE_INVALID_ARGUMENT: return "invalid argument";
+        case MINBPE_INVALID_UTF8: return "invalid UTF-8 input";
+        case MINBPE_INVALID_SPECIAL_MODE: return "invalid special token mode";
+        case MINBPE_DISALLOWED_SPECIAL: return "input contains a disallowed special token";
+        case MINBPE_UNKNOWN_ID: return "unknown token ID";
+        case MINBPE_MODEL_NOT_LOADED: return "pretrained model is not loaded";
+        case MINBPE_REGEX_ERROR: return "regex compilation or matching failed";
+        case MINBPE_OVERFLOW: return "input or output size overflow";
+        case MINBPE_OUT_OF_MEMORY: return "out of memory";
+        default: return "unknown minbpe status";
+    }
 }

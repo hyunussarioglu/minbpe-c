@@ -32,6 +32,16 @@ int tests_failed = 0;
         } \
     } while(0)
 
+#define ASSERT_STATUS(call, expected) \
+    do { \
+        MinbpeStatus status_ = (call); \
+        if (status_ != (expected)) { \
+            fprintf(stderr, "%s returned %s, expected %s at %s:%d\n", #call, \
+                    minbpe_status_string(status_), #expected, __FILE__, __LINE__); \
+            return TEST_FAILED; \
+        } \
+    } while (0)
+
 #define ASSERT_STR_EQUAL(actual, expected, message) \
     do { \
         if (strcmp(actual, expected) != 0) { \
@@ -561,6 +571,7 @@ static int test_invalid_models(void) {
         "minbpe v1\n[\n0\n",              /* invalid regex */
         "minbpe v1\n\n-1\n",              /* invalid count */
         "minbpe v1\n\n1\n",               /* missing special */
+        "minbpe v1\n\n1\n\xFF 300\n",     /* invalid UTF-8 in a special */
         "minbpe v1\n\n1\n<foo> 65\n",     /* byte ID collision */
         "minbpe v1\n\n1\n<foo> 256\n97 98\n", /* merge ID collision */
         "minbpe v1\n\n0\n256 98\n",       /* forward reference */
@@ -638,6 +649,176 @@ static int test_input_validation(void) {
     ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Expected longest special first");
     free(ids);
     regex_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_basic_spans(void) {
+    BasicTokenizer *tok = basic_tokenizer_create();
+    ASSERT(tok && basic_tokenizer_train(tok, "ab", 257, false), "Training failed");
+    /* No terminator. Basic accepts arbitrary bytes, including invalid UTF-8. */
+    const char bytes[] = {'a', 'b', '\0', '\t', '\xFF'};
+    const int expected[] = {256, 0, 9, 255};
+    int *ids;
+    char *decoded;
+    size_t n, len;
+    ASSERT_STATUS(basic_tokenizer_encode_n(tok, bytes, sizeof(bytes), &ids, &n), MINBPE_OK);
+    ASSERT(ids, "Missing Basic IDs");
+    ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Incorrect byte IDs");
+    ASSERT_STATUS(basic_tokenizer_decode_n(tok, ids, n, &decoded, &len), MINBPE_OK);
+    ASSERT(decoded && len == sizeof(bytes) && !memcmp(decoded, bytes, len) && !decoded[len],
+           "Basic lost bytes or omitted the terminator");
+    free(decoded);
+
+    /* Adjacent rows must never merge into the learned "ab" token. */
+    const MinbpeText inputs[] = {{"a", 1}, {"b", 1}, {NULL, 0}, {bytes, sizeof(bytes)}};
+    const size_t offsets[] = {0, 1, 2, 2, 2 + ARRAY_SIZE(expected)};
+    MinbpeBatch batch = {0};
+    ASSERT_STATUS(basic_tokenizer_encode_batch(tok, inputs, ARRAY_SIZE(inputs), &batch, NULL), MINBPE_OK);
+    ASSERT(batch.count == ARRAY_SIZE(inputs) && batch.offsets &&
+           !memcmp(batch.offsets, offsets, sizeof(offsets)), "Incorrect Basic offsets");
+    ASSERT(batch.ids && batch.ids[0] == 'a' && batch.ids[1] == 'b' &&
+           !memcmp(batch.ids + 2, ids, n * sizeof(*ids)), "Basic rows differ from scalar IDs");
+    free(ids);
+    minbpe_batch_free(&batch);
+    ASSERT(!batch.ids && !batch.offsets && !batch.count, "Batch not reset after free");
+    ASSERT_STATUS(basic_tokenizer_encode_batch(tok, NULL, 0, &batch, NULL), MINBPE_OK);
+    ASSERT(!batch.count && batch.ids && batch.offsets && !batch.offsets[0], "Invalid empty batch");
+    minbpe_batch_free(&batch);
+    basic_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_regex_spans(void) {
+    RegexTokenizer *tok = regex_tokenizer_create(NULL);
+    const char *specials[] = {"<x>", "<x>!"};
+    const int special_ids[] = {256, 257};
+    ASSERT(tok && regex_tokenizer_register_special_tokens(tok, specials, special_ids, 2),
+           "Special registration failed");
+    const char *invalid = "\xFF", *unicode = "é[";
+    const int extra_id = 258;
+    ASSERT(!regex_tokenizer_register_special_tokens(tok, &invalid, &extra_id, 1),
+           "Accepted invalid UTF-8 in special");
+    ASSERT(regex_tokenizer_register_special_tokens(tok, &unicode, &extra_id, 1),
+           "Expected literal UTF-8 special");
+    /* The longer special extends one byte past the first span. */
+    const char bytes[] = {'\0', '<', 'x', '>', '!'};
+    int *ids;
+    char *decoded;
+    size_t n, len, failed;
+    ASSERT_STATUS(regex_tokenizer_encode_n(tok, bytes, 4, "all", &ids, &n), MINBPE_OK);
+    ASSERT(ids && n == 2 && ids[0] == 0 && ids[1] == 256, "Special matched beyond the span");
+    ASSERT_STATUS(regex_tokenizer_decode_n(tok, ids, n, &decoded, &len), MINBPE_OK);
+    ASSERT(decoded && len == 4 && !memcmp(decoded, bytes, len) && !decoded[len], "Regex lost bytes");
+    free(decoded);
+    free(ids);
+
+    ASSERT_STATUS(regex_tokenizer_encode_n(tok, unicode, strlen(unicode), "all", &ids, &n), MINBPE_OK);
+    ASSERT(n == 1 && ids[0] == extra_id, "Missed UTF-8 special");
+    free(ids);
+
+    MinbpeText rows[] = {{bytes, 4}, {bytes, 5}};
+    MinbpeBatch batch = {0};
+    ASSERT_STATUS(regex_tokenizer_encode_batch(tok, rows, 2, "all", &batch, &failed), MINBPE_OK);
+    ASSERT(failed == SIZE_MAX && batch.count == 2 && batch.offsets && batch.offsets[0] == 0 &&
+           batch.offsets[1] == 2 && batch.offsets[2] == 4, "Incorrect Regex offsets");
+    const int expected[] = {0, 256, 0, 257};
+    ASSERT(batch.ids && !memcmp(batch.ids, expected, sizeof(expected)), "Incorrect Regex batch IDs");
+    minbpe_batch_free(&batch);
+
+    rows[1] = (MinbpeText){"\xC3\xA9", 1}; /* truncated UTF-8 */
+    ASSERT_STATUS(regex_tokenizer_encode_batch(tok, rows, 2, "all", &batch, &failed), MINBPE_INVALID_UTF8);
+    ASSERT(failed == 1 && !batch.ids && !batch.offsets && !batch.count, "Partial batch after UTF-8 error");
+    ASSERT_STATUS(regex_tokenizer_encode_batch(tok, rows, 2, "bad", &batch, &failed),
+                  MINBPE_INVALID_SPECIAL_MODE);
+    ASSERT(failed == SIZE_MAX, "Invalid policy attributed to an input row");
+    ASSERT_STATUS(regex_tokenizer_encode_n(tok, "a", SIZE_MAX, "bad", &ids, &n),
+                  MINBPE_INVALID_SPECIAL_MODE);
+    ASSERT(!ids && !n, "Invalid mode left stale output");
+    strcpy(tok->base.pattern, "[");
+    ASSERT_STATUS(regex_tokenizer_encode_n(tok, "a", 1, "none", &ids, &n), MINBPE_REGEX_ERROR);
+    ASSERT(!ids && !n, "Regex error left stale output");
+    regex_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_gpt4_batch(void) {
+    GPT4Tokenizer *tok = gpt4_tokenizer_create();
+    ASSERT(tok, "Creation failed");
+    int *ids;
+    char *decoded;
+    size_t n, len, failed = 0;
+    ASSERT_STATUS(gpt4_tokenizer_encode_n(tok, "a", 1, "none", &ids, &n), MINBPE_MODEL_NOT_LOADED);
+    ASSERT(!ids && !n, "Unloaded model returned IDs");
+    const int token = 32;
+    ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, &token, 1, &decoded, &len), MINBPE_MODEL_NOT_LOADED);
+    ASSERT(!decoded && !len, "Unloaded model returned text");
+    ASSERT(gpt4_tokenizer_load(tok, "models/gpt4.model", "models/gpt4.byteshuffle"), "Load failed");
+
+    const char mixed[] = "hello\0<|endoftext|>世界\n\0";
+    const int expected[] = {15339, 188, 100257, 3574, 244, 98220, 198, 188}; /* cl100k_base */
+    const MinbpeText rows[] = {{"hello", 5}, {NULL, 0}, {mixed, sizeof(mixed) - 1}, {"", 0}};
+    MinbpeBatch batch = {0};
+    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), "all", &batch, &failed),
+                  MINBPE_OK);
+    ASSERT(failed == SIZE_MAX && batch.count == ARRAY_SIZE(rows) && batch.ids && batch.offsets &&
+           batch.offsets[0] == 0, "Invalid GPT-4 batch");
+    for (size_t row = 0; row < batch.count; row++) {
+        MinbpeText input = rows[row];
+        ASSERT_STATUS(gpt4_tokenizer_encode_n(tok, input.data, input.len, "all", &ids, &n), MINBPE_OK);
+        ASSERT(ids && batch.offsets[row + 1] == batch.offsets[row] + n &&
+               !memcmp(batch.ids + batch.offsets[row], ids, n * sizeof(*ids)), "Scalar/batch mismatch");
+        if (row == 2) {
+            ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Wrong embedded NUL IDs");
+        }
+        ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, n ? ids : NULL, n, &decoded, &len), MINBPE_OK);
+        ASSERT(decoded && len == input.len && !decoded[len] &&
+               (!len || !memcmp(decoded, input.data, len)), "GPT-4 byte round-trip failed");
+        free(ids);
+        free(decoded);
+    }
+    minbpe_batch_free(&batch);
+    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), "none_raise", &batch, &failed),
+                  MINBPE_DISALLOWED_SPECIAL);
+    ASSERT(failed == 2 && !batch.ids && !batch.offsets && !batch.count, "Missed special after NUL");
+    gpt4_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
+static int test_span_errors(void) {
+    BasicTokenizer *tok = basic_tokenizer_create();
+    ASSERT(tok, "Creation failed");
+    int unknown = -1, *ids = &unknown;
+    char *decoded = "stale";
+    size_t n = 99, failed = 0;
+    ASSERT_STATUS(basic_tokenizer_encode_n(tok, NULL, 1, &ids, &n), MINBPE_INVALID_ARGUMENT);
+    ASSERT(!ids && !n, "Bad input left stale output");
+    n = 99;
+    ASSERT_STATUS(basic_tokenizer_encode_n(tok, "a", 1, NULL, &n), MINBPE_INVALID_ARGUMENT);
+    ASSERT(!n, "Missing ID output left stale length");
+    ASSERT_STATUS(basic_tokenizer_decode_n(tok, &unknown, 1, &decoded, NULL), MINBPE_INVALID_ARGUMENT);
+    ASSERT(!decoded, "Missing length left stale text");
+    ASSERT_STATUS(basic_tokenizer_decode_n(tok, NULL, 1, &decoded, &n), MINBPE_INVALID_ARGUMENT);
+    ASSERT_STATUS(basic_tokenizer_decode_n(tok, &unknown, 1, &decoded, &n), MINBPE_UNKNOWN_ID);
+    ASSERT(!decoded && !n, "Unknown ID left stale output");
+    ASSERT_STATUS(basic_tokenizer_encode_n(tok, "a", SIZE_MAX, &ids, &n), MINBPE_OVERFLOW);
+    ASSERT_STATUS(basic_tokenizer_decode_n(tok, &unknown, SIZE_MAX, &decoded, &n), MINBPE_OVERFLOW);
+
+    MinbpeBatch batch = {0};
+    const MinbpeText input = {"a", 1};
+    ASSERT_STATUS(basic_tokenizer_encode_batch(tok, &input, 1, NULL, &failed), MINBPE_INVALID_ARGUMENT);
+    ASSERT_STATUS(basic_tokenizer_encode_batch(tok, NULL, 1, &batch, &failed), MINBPE_INVALID_ARGUMENT);
+    ASSERT_STATUS(basic_tokenizer_encode_batch(tok, &input, SIZE_MAX, &batch, &failed), MINBPE_OVERFLOW);
+    ASSERT(failed == SIZE_MAX && !batch.ids && !batch.offsets && !batch.count, "Invalid overflow result");
+    const MinbpeText invalid[] = {input, {NULL, 1}};
+    ASSERT_STATUS(basic_tokenizer_encode_batch(tok, invalid, 2, &batch, &failed),
+                  MINBPE_INVALID_ARGUMENT);
+    ASSERT(failed == 1 && !batch.ids && !batch.offsets && !batch.count, "Invalid input row");
+    const MinbpeText huge[] = {input, {"a", SIZE_MAX / sizeof(int)}};
+    ASSERT_STATUS(basic_tokenizer_encode_batch(tok, huge, 2, &batch, &failed), MINBPE_OVERFLOW);
+    ASSERT(failed == 1 && !batch.ids && !batch.offsets && !batch.count, "Batch size overflow");
+    const char *message = minbpe_status_string(MINBPE_OUT_OF_MEMORY);
+    ASSERT(message && message[0], "Missing status description");
+    basic_tokenizer_destroy(tok);
     return TEST_PASSED;
 }
 
@@ -765,6 +946,10 @@ test_case test_cases[] = {
     {"test_custom_pattern_and_spaced_token", test_custom_pattern_and_spaced_token},
     {"test_pattern_changes", test_pattern_changes},
     {"test_input_validation", test_input_validation},
+    {"test_basic_spans", test_basic_spans},
+    {"test_regex_spans", test_regex_spans},
+    {"test_gpt4_batch", test_gpt4_batch},
+    {"test_span_errors", test_span_errors},
     {"test_invalid_models", test_invalid_models},
     {"test_gpt4_load_failure", test_gpt4_load_failure},
 };

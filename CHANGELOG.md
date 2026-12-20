@@ -9,6 +9,11 @@
 - Reuse compiled PCRE2 patterns for encoding and training. The built-in
   pattern uses JIT when available. Rebuild C applications against the new
   headers because `Tokenizer` now owns a compiled pattern pointer.
+- Add `*_tokenizer_encode_n`, `*_tokenizer_decode_n` and `*_tokenizer_encode_batch`
+  for Basic, Regex and GPT-4. The new calls preserve embedded NUL bytes and
+  return a `MinbpeStatus`. Batch errors can identify the failing row.
+- Report specific encoding and decoding errors in the CLI. Reject malformed
+  UTF-8 in special-token names during registration and model loading.
 
 ## 1.0.0
 

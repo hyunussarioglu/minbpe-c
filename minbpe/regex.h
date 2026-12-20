@@ -25,6 +25,15 @@ int* regex_tokenizer_encode(RegexTokenizer *tok, const char *text, const char *a
 int* regex_tokenizer_encode_ordinary(RegexTokenizer *tok, const char *text, size_t *out_len);
 char* regex_tokenizer_decode(RegexTokenizer *tok, const int *ids, size_t ids_len);
 
+/* See base.h for result ownership and errors. Encode valid UTF-8 using
+ * allowed_special "none" (also NULL), "none_raise" or "all". */
+MinbpeStatus regex_tokenizer_encode_n(const RegexTokenizer *tok, const char *text, size_t len,
+    const char *allowed_special, int **out_ids, size_t *out_len);
+MinbpeStatus regex_tokenizer_decode_n(const RegexTokenizer *tok, const int *ids, size_t count,
+    char **out_text, size_t *out_len);
+MinbpeStatus regex_tokenizer_encode_batch(const RegexTokenizer *tok, const MinbpeText *inputs,
+    size_t count, const char *allowed_special, MinbpeBatch *out, size_t *failed_index);
+
 /* Internal helpers */
 bool regex_pattern_valid(const char *pattern);
 int* regex_encode_chunk(RegexTokenizer *tok, const uint8_t *text_bytes, size_t len, size_t *out_len);

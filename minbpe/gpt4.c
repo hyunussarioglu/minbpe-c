@@ -96,16 +96,38 @@ void gpt4_tokenizer_save(GPT4Tokenizer *tok, const char *file_prefix) {
     fprintf(stderr, "Error: GPT4Tokenizer cannot be saved.\n");
 }
 
+static EncodeSpec gpt4_spec(const GPT4Tokenizer *tok, const char *allowed_special) {
+    return (EncodeSpec){
+        .base = tok ? &tok->regex.base : NULL,
+        .shuffle = tok ? tok->byte_shuffle : NULL,
+        .mode = regex_encode_mode(allowed_special)
+    };
+}
+
+MinbpeStatus gpt4_tokenizer_encode_n(const GPT4Tokenizer *tok, const char *text, size_t len,
+    const char *allowed_special, int **out_ids, size_t *out_len) {
+    return minbpe_encode_text(gpt4_spec(tok, allowed_special), text, len, out_ids, out_len);
+}
+
+MinbpeStatus gpt4_tokenizer_encode_batch(const GPT4Tokenizer *tok, const MinbpeText *inputs,
+    size_t count, const char *allowed_special, MinbpeBatch *out, size_t *failed_index) {
+    return minbpe_encode_batch(gpt4_spec(tok, allowed_special), inputs, count, out, failed_index);
+}
+
+MinbpeStatus gpt4_tokenizer_decode_n(const GPT4Tokenizer *tok, const int *ids, size_t count,
+    char **out_text, size_t *out_len) {
+    return decode_ids(tok ? &tok->regex.base : NULL, ids, count,
+                      tok ? tok->inverse_byte_shuffle : NULL, out_text, out_len);
+}
+
 int *gpt4_tokenizer_encode(GPT4Tokenizer *tok, const char *text, const char *allowed_special,
                            size_t *out_len) {
-    if (!tok || !tok->regex.base.num_merges) {
-        if (out_len) *out_len = 0;
-        return NULL;
-    }
-    return regex_encode(&tok->regex, text, allowed_special, tok->byte_shuffle, out_len);
+    return minbpe_encode_string(gpt4_spec(tok, allowed_special), text, out_len);
 }
 
 char *gpt4_tokenizer_decode(GPT4Tokenizer *tok, const int *ids, size_t n) {
-    if (!tok || !tok->regex.base.num_merges) return NULL;
-    return decode_ids(&tok->regex.base, ids, n, tok->inverse_byte_shuffle, NULL);
+    char *text;
+    size_t len;
+    gpt4_tokenizer_decode_n(tok, ids, n, &text, &len);
+    return text;
 }

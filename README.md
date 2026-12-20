@@ -5,7 +5,8 @@ based on [Andrej Karpathy's minbpe](https://github.com/karpathy/minbpe).
 Train a tokenizer on your own text or use the bundled `cl100k_base` model
 offline.
 
-[How BPE works](ALGORITHM.md) · [Benchmarks against tiktoken](#benchmarks) ·
+[How BPE works](ALGORITHM.md) · [C API](#length-aware-c-api-and-batch-encoding) ·
+[Benchmarks against tiktoken](#benchmarks) ·
 [Changelog](CHANGELOG.md) · [Release checklist](RELEASING.md)
 
 ## Quick start
@@ -141,7 +142,7 @@ the five standard `cl100k_base` special tokens and loads the matching
 ### Dependencies
 
 - **C compiler**: GCC or Clang with C99 support and GNU Make.
-- **PCRE2**: `libpcre2-8` for the regex‑based tokenizer.
+- **PCRE2**: `libpcre2-8` with `PCRE2_LITERAL` support for the regex‑based tokenizer.
 
 On Ubuntu / Debian:
 
@@ -201,16 +202,79 @@ See [RELEASING.md](RELEASING.md) for the release procedure.
 
 ### API and error handling
 
-Rebuild C applications against the updated headers. `Tokenizer` now contains a pointer to its compiled PCRE2 pattern, which changes the layout of the public structs. The `minbpe v1` file format and public function signatures are unchanged.
+Rebuild C applications against the updated headers. `Tokenizer` now contains a pointer to its compiled PCRE2 pattern, which changes the layout of the public structs. The `minbpe v1` file format and existing public function signatures are unchanged.
 
 Each encoder call uses its own match data. Multiple threads can encode with the same tokenizer while it is read-only. Give training, loading, registration, direct edits and destruction exclusive access. PCRE2 uses JIT for the built-in pattern when available. To use the interpreter for all patterns, build with `make -B CFLAGS="-Wall -Wextra -O2 -std=c99 -DMINBPE_NO_JIT"`.
 
 Basic and Regex training, special-token registration, model loading and saving return `bool`. A failed training, registration or load leaves the previous tokenizer usable. Successful retraining replaces the old merges and keeps registered specials if their IDs still fit. Empty training input produces a byte-only model, plus any registered specials.
 
-- Input text is a NUL-terminated C string. Regex and GPT-4 expect valid UTF-8. Custom patterns preserve unmatched spans as separate chunks. PCRE2's `\C` byte escape is disabled to keep matches on character boundaries.
-- Free successful encode and decode results with `free()`. An empty encoding has a non-NULL buffer and length zero. On failure, encoding returns `NULL` and sets the output length to zero. Decoding an unknown ID returns `NULL`.
+- Training and the original `*_tokenizer_encode` functions take NUL-terminated C strings. Regex and GPT-4 expect valid UTF-8. Custom patterns preserve unmatched spans as separate chunks. PCRE2's `\C` byte escape is disabled to keep matches on character boundaries.
+- With the original functions, free successful encode and decode results with `free()`. An empty encoding has a non-NULL buffer and length zero. On failure, encoding returns `NULL` and sets the output length to zero. Decoding an unknown ID returns `NULL`.
 - Training accepts vocabulary sizes from 256 through 131,072. The combined size of expanded token bytes defaults to 64 MiB to bound model expansion. You can override `MAX_VOCAB_BYTES` when compiling.
 - Load the bundled GPT-4 assets before encoding or decoding. The loader checks for 100,000 merges, a nonempty split pattern, the five standard special tokens and a permutation of all 256 bytes. The GPT-4 decoder accepts ordinary and special IDs in the same sequence.
+
+### Length-aware C API and batch encoding
+
+Use `*_tokenizer_encode_n` for a buffer that contains NUL bytes or has no
+terminator. Basic accepts arbitrary bytes. Regex and GPT-4 accept UTF-8,
+including U+0000. The CLI still rejects NUL bytes in input.
+
+| Operation | Basic example | Result |
+| --- | --- | --- |
+| Encode one buffer | `basic_tokenizer_encode_n(tok, data, len, &ids, &n)` | `n` token IDs |
+| Decode IDs | `basic_tokenizer_decode_n(tok, ids, n, &text, &len)` | `len` bytes plus a trailing NUL |
+| Encode independent rows | `basic_tokenizer_encode_batch(tok, rows, count, &batch, &failed)` | One ID array and `count + 1` offsets |
+
+For Regex and GPT-4, change the prefix to `regex_` or `gpt4_` and pass
+[`allowed_special`](#special-tokens-and-id-ranges) after the input length
+or row count when encoding. For example, use
+`gpt4_tokenizer_encode_n(tok, data, len, "none", &ids, &n)`.
+
+These calls return a [`MinbpeStatus`](minbpe/base.h). Check for `MINBPE_OK`
+and use `minbpe_status_string(status)` for a static error message.
+On failure the function clears the outputs and discards any partial batch.
+The optional `failed` index identifies the failing row, starting at zero.
+It is `SIZE_MAX` on success or for a batch-wide error.
+
+Inputs are borrowed for the call. A `NULL` input pointer is valid only
+with a zero length. Free individual results with `free()` even when empty.
+For batches, row `i` starts at `batch.offsets[i]` and ends just before
+`batch.offsets[i + 1]`. Release the whole batch with `minbpe_batch_free`
+before reusing it.
+
+This example prints `3`, `0` and `2` on separate lines. The first row
+contains a NUL, so use the decoded byte count instead of `strlen`.
+
+```c
+#include <minbpe/basic.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    BasicTokenizer *tok = basic_tokenizer_create();
+    if (!tok) return 1;
+    const MinbpeText rows[] = {{"a\0b", 3}, {NULL, 0}, {"hi", 2}};
+    MinbpeBatch batch = {0};
+    size_t failed;
+    MinbpeStatus status = basic_tokenizer_encode_batch(tok, rows, 3, &batch, &failed);
+    if (failed != SIZE_MAX) fprintf(stderr, "Failed at row %zu\n", failed);
+
+    for (size_t i = 0; i < batch.count; i++) {
+        size_t start = batch.offsets[i];
+        size_t n = batch.offsets[i + 1] - start;
+        char *text;
+        size_t len;
+        status = basic_tokenizer_decode_n(tok, batch.ids + start, n, &text, &len);
+        if (status != MINBPE_OK) break;
+        printf("%zu\n", len);
+        free(text);
+    }
+    if (status != MINBPE_OK) fprintf(stderr, "%s\n", minbpe_status_string(status));
+    minbpe_batch_free(&batch);
+    basic_tokenizer_destroy(tok);
+    return status != MINBPE_OK;
+}
+```
 
 ### Training demo (`train`)
 
@@ -423,13 +487,11 @@ For a vocabulary size of `vocab_size`:
 - **256 … vocab_size‑1** are used for merge tokens created during training.
 - **Special tokens** must use IDs **≥ vocab_size** and are registered explicitly.
 
-In the example above with `vocab_size = 32768`, the largest merge token ID will be 32767, so 32768 is the first available special ID. IDs can be sparse. Register up to 16 unique names and IDs. Each name must contain 1–63 bytes, may include spaces, and must fit on a single line. The `RegexTokenizer` API mirrors the Python version:
+In the example above with `vocab_size = 32768`, the largest merge token ID will be 32767, so 32768 is the first available special ID. IDs can be sparse. Register up to 16 unique names and IDs. Each name must be valid UTF-8, contain 1–63 bytes and fit on one line. Spaces are allowed. Both Regex and GPT-4 support these modes.
 
-- **`allowed_special = "none"`**: treat special token strings as ordinary text.
-- **`allowed_special = "none_raise"`**: return `NULL` if any registered special token appears in the input.
-- **`allowed_special = "all"`**: split on special tokens and emit their IDs directly.
-
-The `GPT4Tokenizer` follows the same contract for `allowed_special`.
+- `"none"` or `NULL` treats special token strings as ordinary text.
+- `"none_raise"` rejects any registered special token. The new functions return `MINBPE_DISALLOWED_SPECIAL` and the original encoders return `NULL`.
+- `"all"` splits on special tokens and emits their IDs directly.
 
 ---
 
@@ -468,6 +530,7 @@ They cover:
 - **Special‑token handling** for GPT‑4 style tokens (`<|endoftext|>`, FIM tokens, etc.).
 - **Save/load invariants** with and without special tokens.
 - Exact GPT-4 reference IDs, mixed special tokens and Unicode whitespace.
+- Explicit byte lengths, embedded NULs, batch boundaries and error reporting.
 - Empty inputs, repeated training, overlapping merges, custom regex gaps and failed model loads.
 - CLI pipelines, byte-exact decoding, model selection, invalid arguments and overwrite protection.
 
