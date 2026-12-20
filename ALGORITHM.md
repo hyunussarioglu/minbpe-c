@@ -35,23 +35,33 @@ code point but takes two UTF-8 bytes, `0xC3` and `0xA9`. A token can hold just
 part of a character.
 
 - **Basic** treats the entire input as one chunk. Any adjacent bytes can pair.
-- **Regex** uses [`visit_chunks`](minbpe/regex.c#L99) to split valid UTF-8
+- **Regex** uses [`visit_chunks`](minbpe/regex.c#L113) to split valid UTF-8
   with PCRE2. The pattern `[a-z]+` splits `ab--cd` into `ab`, `--`, and `cd`.
   The unmatched gap survives as its own chunk. Training pools counts across
   chunks, but a pair can never cross a boundary. The two hyphens can merge
   with each other, while `b` and the first hyphen stay separate.
-- **GPT-4** [loads](minbpe/gpt4.c#L69) the split pattern and merges from the pretrained
-  [`cl100k_base` model](models/gpt4.model). Its [byte permutation](models/gpt4.byteshuffle)
-  maps each byte to a starting ID. A space (byte 32) becomes ID 220.
-  The first merge combines two spaces into ID 256.
+- **`GPT4Tokenizer`** [loads](minbpe/gpt4.c#L88) the split pattern, special
+  tokens and merges for [`cl100k_base`](models/gpt4.model) or
+  [`o200k_base`](models/o200k_base.model). Each model's `.byteshuffle`
+  file maps bytes to starting IDs. In both models a space (byte 32)
+  becomes ID 220, and the first merge combines two spaces into ID 256.
+  The same text can produce different IDs. For example, `hello` is
+  15339 in `cl100k_base` and 24912 in `o200k_base`.
 
-Regex and GPT-4 tokenizers keep the compiled PCRE2 pattern with the model.
+The [`o200k_base` exporter](tools/export_o200k.py) reconstructs each merge
+from the published token ranks. It splits the token into bytes and applies
+the lowest-ranked earlier merge, breaking ties left to right, until two
+parts remain. Their IDs are the merge pair for that token. The two word
+rules in the split pattern share an optional contraction suffix. Writing
+that suffix once keeps the pattern within the v1 format's 255-byte limit.
+
+Regex and pretrained tokenizers keep the compiled PCRE2 pattern with the model.
 Encoding and training reuse that code and allocate separate match data for
-each call. The built-in pattern uses PCRE2's just-in-time compiler when
+each call. Both built-in patterns use PCRE2's just-in-time compiler when
 available. Custom patterns use the interpreter. Each new subject, including
 the text after a special token, starts with UTF-8 validation.
 
-For Regex and GPT-4, [`encode_row`](minbpe/regex.c#L292) handles registered
+For Regex and pretrained tokenizers, [`encode_row`](minbpe/regex.c#L306) handles registered
 special tokens before splitting ordinary text. `"all"` emits the longest
 match at each position as one explicit ID. `"none"` treats the spelling as
 ordinary text. `"none_raise"` rejects input containing a registered special.
@@ -102,13 +112,13 @@ result whether we process them in batches or one at a time.
 [`encode_records`](minbpe/encode.c#L161) reserves space for at most one ID
 per input byte. It encodes each row independently into the same array and
 records the running ID count after each row. Empty rows repeat the previous
-offset. Regex and GPT-4 reuse the call's match data across rows, starting
+offset. Regex and pretrained tokenizers reuse the call's match data across rows, starting
 a fresh UTF-8 check for each subject. Neither merges nor special tokens
 can cross a row boundary.
 
 ## Saving and decoding
 
-In the example's [v1 model](minbpe/model.c#L103), the blank second line holds
+In the example's [v1 model](minbpe/model.c#L110), the blank second line holds
 Basic's empty regex pattern. The zero means there are no special tokens.
 Each remaining line gives a merge's two input IDs. Output IDs start at 256
 and follow file order.
@@ -128,7 +138,7 @@ companion `.vocab` file is for inspection. Loading the `.model` rebuilds the
 concatenates its children's bytes once, so ID 258 already contains `aaab`.
 
 [`decode_ids`](minbpe/base.c#L379) validates the IDs, measures the output,
-then copies each entry into one buffer. GPT-4 reverses the byte permutation
+then copies each entry into one buffer. The pretrained decoder reverses the byte permutation
 for ordinary tokens and copies special tokens literally. Joining the five
 entries in our example recovers `aaabdaaabac`. The `*_tokenizer_decode_n`
 functions report the exact byte count, including embedded NULs and excluding
@@ -139,5 +149,6 @@ the extra terminator.
 In [the test suite](tests/test_tokenizer.c), `test_training_against_recount`
 checks each training choice against a fresh count. `test_long_encoding`
 compares the encoder with a simple loop over every rule in rank order.
-`test_regex_training_boundaries` checks the handling of gaps, and
-`test_gpt4_reference_ids` checks exact IDs against recorded `cl100k_base` examples.
+`test_regex_training_boundaries` checks the handling of gaps.
+`test_gpt4_reference_ids` and `test_o200k_base` check exact IDs against
+recorded examples for each pretrained encoding.

@@ -1,16 +1,7 @@
 /*
- * gpt4.h
- * Pretrained GPT-4 / cl100k_base tokenizer wrapper.
- *
- * This mirrors the Python GPT4Tokenizer: it is a thin wrapper around the
- * RegexTokenizer that:
- *  - uses the GPT-4 regex split pattern,
- *  - loads pretrained merges and special tokens from a .model file, and
- *  - applies the historical byte_shuffle / inverse_byte_shuffle mapping.
- *
- * The GPT4Tokenizer is PRETRAINED-ONLY: it cannot be trained or saved.
- * Load the bundled cl100k_base .model file and its 256-entry
- * byte shuffle table (see README for details).
+ * Pretrained cl100k_base and o200k_base tokenizers. Both use regex splitting,
+ * byte permutations and the same BPE engine. The GPT4Tokenizer name is kept
+ * for compatibility. Training and saving are unsupported.
  */
 
 #ifndef MINBPE_GPT4_H
@@ -31,10 +22,9 @@ typedef struct {
 GPT4Tokenizer* gpt4_tokenizer_create(void);
 void gpt4_tokenizer_destroy(GPT4Tokenizer *tok);
 
-/* Load pretrained GPT-4 data:
- *  - model_file: merges + specials in tokenizer_save() format
- *  - shuffle_file: 256 integers (one per line) giving byte_shuffle[b]
- */
+/* Load a .model and its 256-entry .byteshuffle table. Use the gpt4 pair
+ * for cl100k_base or the o200k_base pair for o200k_base. The model contents
+ * select the encoding. On failure any previously loaded model stays active. */
 bool gpt4_tokenizer_load(GPT4Tokenizer *tok,
                          const char *model_file,
                          const char *shuffle_file);

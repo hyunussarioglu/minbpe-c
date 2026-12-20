@@ -71,7 +71,14 @@ static bool read_model(FILE *file, Tokenizer *tok) {
 
     int status;
     while ((status = read_line(file, line, sizeof(line))) == 1) {
-        if (tok->num_merges >= tok->merges_capacity) return false;
+        /* Only larger pretrained models need more than the training limit. */
+        if (tok->num_merges == tok->merges_capacity) {
+            if (tok->num_merges >= MAX_MODEL_MERGES) return false;
+            MergeEntry *larger = realloc(tok->merges, MAX_MODEL_MERGES * sizeof(*larger));
+            if (!larger) return false;
+            tok->merges = larger;
+            tok->merges_capacity = MAX_MODEL_MERGES;
+        }
         char *separator = strchr(line, ' ');
         if (!separator) return false;
         *separator = '\0';

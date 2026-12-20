@@ -40,8 +40,9 @@ static void usage(FILE *out) {
           "       minbpe --help | --version\n\n"
           "Omit input or use --input - to read stdin. Use -- before text starting with '-'.\n"
           "Train writes PREFIX.model and PREFIX.vocab. Defaults are regex, 512, tokenizer.\n"
-          "Use --force to replace existing files. MODEL is gpt4 (default) or a .model file.\n"
-          "MINBPE_MODEL_DIR overrides the directory containing the two gpt4 files.\n"
+          "Use --force to replace existing files.\n"
+          "MODEL is cl100k_base (default alias gpt4), o200k_base or a .model file.\n"
+          "MINBPE_MODEL_DIR overrides the directory containing the bundled model files.\n"
           "Encode prints decimal IDs. Special tokens are literal by default (none),\n"
           "rejected with none_raise or recognized with all. Count prints the number of IDs.\n"
           "With --lines, read one record per line from a file or stdin. LF and CRLF\n"
@@ -299,20 +300,22 @@ static bool process_lines(RegexTokenizer *tok, const int *shuffle, const int *in
 
 /* Resolve the installed share directory or the checkout relative to the binary,
  * even when it is invoked through PATH from a different directory. */
-static char *with_suffix(const char *path, size_t n, const char *suffix) {
-    size_t extra = strlen(suffix) + 1;
-    if (n > SIZE_MAX - extra) return NULL;
-    char *result = malloc(n + extra);
+static char *model_path(const char *path, size_t n, const char *dir, const char *file) {
+    size_t middle = strlen(dir), end = strlen(file) + 1;
+    if (n > SIZE_MAX - middle || n + middle > SIZE_MAX - end) return NULL;
+    char *result = malloc(n + middle + end);
     if (result) {
         memcpy(result, path, n);
-        memcpy(result + n, suffix, extra);
+        memcpy(result + n, dir, middle);
+        memcpy(result + n + middle, file, end);
     }
     return result;
 }
 
-static char *bundled_model(const char *argv0) {
+static char *bundled_model(const char *argv0, ModelKind kind) {
+    const char *name = kind == MODEL_O200K ? "o200k_base.model" : "gpt4.model";
     const char *dir = getenv("MINBPE_MODEL_DIR");
-    if (dir && *dir) return with_suffix(dir, strlen(dir), "/gpt4.model");
+    if (dir && *dir) return model_path(dir, strlen(dir), "/", name);
     const char *exe = argv0;
 #if defined(__linux__)
     char buffer[PATH_MAX];
@@ -332,30 +335,35 @@ static char *bundled_model(const char *argv0) {
     const char *slash = strrchr(exe, '/');
     if (!slash) return NULL;
     size_t len = (size_t)(slash - exe);
-    char *path = with_suffix(exe, len, "/../share/minbpe/gpt4.model");
+    char *path = model_path(exe, len, "/../share/minbpe/", name);
     FILE *file = path ? fopen(path, "rb") : NULL;
     if (file) {
         fclose(file);
         return path;
     }
     free(path);
-    return with_suffix(exe, len, "/../models/gpt4.model");
+    return model_path(exe, len, "/../models/", name);
 }
 
 static bool run_model(const Options *opt, const char *text, const char *argv0) {
-    bool bundled = !strcmp(opt->model, "gpt4");
-    char *path = bundled ? bundled_model(argv0) : NULL;
+    ModelKind requested = MODEL_CUSTOM;
+    if (!strcmp(opt->model, "gpt4") || !strcmp(opt->model, "cl100k_base")) requested = MODEL_CL100K;
+    else if (!strcmp(opt->model, "o200k_base")) requested = MODEL_O200K;
+    bool bundled = requested != MODEL_CUSTOM;
+    char *path = bundled ? bundled_model(argv0, requested) : NULL;
     const char *model = bundled ? path : opt->model;
     /* Load directly so only the model's own split pattern is compiled. */
     RegexTokenizer tok = {0};
     bool ok = model && tokenizer_load(&tok.base, model);
     int shuffle[256], inverse[256];
-    bool shuffled = bundled || (ok && cl100k_specials_present(&tok.base));
+    ModelKind kind = ok ? pretrained_kind(&tok.base) : MODEL_CUSTOM;
+    if (kind == MODEL_INVALID || (bundled && kind != requested)) ok = false;
+    bool shuffled = bundled || kind != MODEL_CUSTOM;
     if (ok && shuffled) {
         size_t len = strlen(model);
         if (len >= 6 && !strcmp(model + len - 6, ".model")) len -= 6;
-        char *table = with_suffix(model, len, ".byteshuffle");
-        ok = table && cl100k_load_shuffle(&tok.base, table, shuffle, inverse);
+        char *table = model_path(model, len, "", ".byteshuffle");
+        ok = table && pretrained_read_shuffle(table, shuffle, inverse);
         free(table);
     }
     if (!ok) {

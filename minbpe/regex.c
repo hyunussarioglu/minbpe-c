@@ -18,10 +18,24 @@ static const char GPT4_PCRE_PATTERN[] =
     GPT4_PREFIX WS_CHARS "\\p{L}\\p{N}]++[\\r\\n]*|" WS "*[\\r\\n]|"
     WS "+(?![^" WS_CHARS "])|" WS "+";
 
+/* The two o200k word alternatives share the optional contraction suffix.
+ * Factoring it out leaves the serialized pattern within the v1 byte limit. */
+#define LEAD "[^\\r\\n\\p{L}\\p{N}]?"
+#define UPPER "[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]"
+#define LOWER "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]"
+#define O200K_PREFIX "(?:" LEAD UPPER "*" LOWER "+|" LEAD UPPER "+" LOWER "*)" \
+                     "(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^"
+const char O200K_SPLIT_PATTERN[] =
+    O200K_PREFIX "\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+static const char O200K_PCRE_PATTERN[] =
+    O200K_PREFIX WS_CHARS "\\p{L}\\p{N}]+[\\r\\n/]*|" WS "*[\\r\\n]+|"
+    WS "+(?![^" WS_CHARS "])|" WS "+";
+
 static pcre2_code *compile_pattern(const char *pattern) {
     int error;
     PCRE2_SIZE offset;
     if (!strcmp(pattern, GPT4_SPLIT_PATTERN)) pattern = GPT4_PCRE_PATTERN;
+    else if (!strcmp(pattern, O200K_SPLIT_PATTERN)) pattern = O200K_PCRE_PATTERN;
     /* Forbid \C so a match can never end in the middle of a UTF-8 character. */
     return pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED,
                          PCRE2_UTF | PCRE2_UCP | PCRE2_NEVER_BACKSLASH_C,
@@ -83,8 +97,8 @@ bool regex_prepare_pattern(Tokenizer *tok) {
     }
 #ifndef MINBPE_NO_JIT
     /* PCRE2 uses the interpreter if JIT is unavailable. Restrict JIT to
-     * the built-in pattern so custom patterns retain their match limits. */
-    if (!strcmp(tok->pattern, GPT4_SPLIT_PATTERN))
+     * built-in patterns so custom patterns retain their match limits. */
+    if (!strcmp(tok->pattern, GPT4_SPLIT_PATTERN) || !strcmp(tok->pattern, O200K_SPLIT_PATTERN))
         (void)pcre2_jit_compile(pattern->code, PCRE2_JIT_COMPLETE);
 #endif
     strcpy(pattern->source, tok->pattern);

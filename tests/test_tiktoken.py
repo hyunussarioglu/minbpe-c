@@ -1,4 +1,4 @@
-"""Compare the bundled GPT-4 tokenizer with tiktoken. Run with make test-tiktoken."""
+"""Compare both bundled encodings with tiktoken. Run with make test-tiktoken."""
 
 import ctypes as C
 import random
@@ -34,6 +34,17 @@ def examples(specials):
     yield "".join(rng.choices(ascii_lowercase, k=32768))
     yield from ["", "ab" * 20000, "\0" * 3000, "a" * 40000, "a\0b\0c", "\t" * 4096,
                 "😀" * 1000, "<|endof", "text|>", "don't I'LL 1234567\r\n", "".join(sorted(specials))]
+    # Exercise o200k_base's case, combining-mark, contraction and slash boundaries.
+    yield from [
+        "HTTPServer2XMLParser camelCase ǅuro ÉTÉ",
+        "I'm WE'RE you've He'D she'll can't THAT'S",
+        "é e\u0301 A\u0308ngstro\u0308m \u0301abc",
+        "नमस्ते दुनिया! مرحباً بالعالم こんにちは世界",
+        "https://example.com/a///b?!/\r\n//\n\r",
+        " \u180e!\u00a0\t\r\n  a\u3000b  ",
+        "<|fim_prefix|>x<|fim_middle|>y<|fim_suffix|>",  # Ordinary text in o200k_base.
+        "<|endoftext|>\0<|endofprompt|><|endoftext|>",
+    ]
 
 
 def decoder(lib, tok):
@@ -66,30 +77,31 @@ def check_batch(lib, tok, reference, texts, mode, check_decode):
     data = [text.encode() for text in texts]
     rows = (Text * len(data))(*(Text(buf, len(buf)) for buf in data))
     batch, failed = Batch(), Size()
+    case = f"{reference.name} {mode}"
     status = encode(tok, rows, len(rows), mode.encode(), C.byref(batch), C.byref(failed))
     try:
         if status:
             where = f"row {failed.value}" if failed.value < len(rows) else "batch"
-            raise SystemExit(f"{mode} {where}: {message(status).decode()}")
+            raise SystemExit(f"{case} {where}: {message(status).decode()}")
         if (batch.count != len(rows) or not batch.ids or not batch.offsets or
                 batch.offsets[0] != 0 or failed.value != Size(-1).value):
-            raise SystemExit(f"{mode}: invalid batch result")
+            raise SystemExit(f"{case}: invalid batch result")
         start = 0
         for i, text in enumerate(texts):
             ids = (reference.encode_ordinary(text) if mode == "none"
                    else reference.encode(text, allowed_special="all"))
             end = start + len(ids)
             if batch.offsets[i + 1] != end:
-                raise SystemExit(f"{mode} row {i}: expected offset {end}, got "
+                raise SystemExit(f"{case} row {i}: expected offset {end}, got "
                                  f"{batch.offsets[i + 1]} for {text[:80]!r}")
             actual = batch.ids[start:end]
             if actual != ids:
                 j = next(j for j, token in enumerate(actual) if token != ids[j])
-                raise SystemExit(f"{mode} row {i} token {j}: expected {ids[j]}, got "
+                raise SystemExit(f"{case} row {i} token {j}: expected {ids[j]}, got "
                                  f"{actual[j]} for {text[:80]!r}")
-            check_decode(actual, data[i], f"{mode} row {i}")
+            check_decode(actual, data[i], f"{case} row {i}")
             start = end
-        print(f"{mode}: {len(rows):,} rows, {start:,} IDs match cl100k_base, all rows round-trip")
+        print(f"{case}: {len(rows):,} rows, {start:,} IDs match, all rows round-trip")
     finally:
         release(C.byref(batch))
 
@@ -101,11 +113,11 @@ def check_vocabulary(reference, check_decode):
         try:
             expected = reference.decode_single_token_bytes(token)
             valid += 1
-        except KeyError:  # cl100k_base has holes between the special IDs.
+        except KeyError:  # Both encodings have gaps among their special IDs.
             expected = None
             gaps += 1
-        check_decode([token], expected, f"ID {token}")
-    print(f"Vocabulary: {valid:,} IDs match byte for byte, {gaps} unused IDs rejected")
+        check_decode([token], expected, f"{reference.name} ID {token}")
+    print(f"{reference.name}: {valid:,} IDs match byte for byte, {gaps} unused IDs rejected")
 
 
 def main():
@@ -116,20 +128,21 @@ def main():
             raise
         raise SystemExit("Install the reference with python3 -m pip install tiktoken==0.14.0")
 
-    reference = tiktoken.get_encoding("cl100k_base")
     lib = C.CDLL("./libminbpe.so")
     create = bind(lib, "gpt4_tokenizer_create", Ptr)
     load = bind(lib, "gpt4_tokenizer_load", C.c_bool, Ptr, Bytes, Bytes)
     destroy = bind(lib, "gpt4_tokenizer_destroy", None, Ptr)
     tok = create()
     try:
-        if not tok or not load(tok, b"models/gpt4.model", b"models/gpt4.byteshuffle"):
-            raise SystemExit("Failed to load the bundled GPT-4 tokenizer")
-        check_decode = decoder(lib, tok)
-        check_vocabulary(reference, check_decode)
-        texts = list(examples(reference.special_tokens_set))
-        for mode in ("none", "all"):
-            check_batch(lib, tok, reference, texts, mode, check_decode)
+        for name, stem in (("cl100k_base", b"models/gpt4"), ("o200k_base", b"models/o200k_base")):
+            if not tok or not load(tok, stem + b".model", stem + b".byteshuffle"):
+                raise SystemExit(f"Failed to load the bundled {name} tokenizer")
+            reference = tiktoken.get_encoding(name)
+            check_decode = decoder(lib, tok)
+            check_vocabulary(reference, check_decode)
+            texts = list(examples(reference.special_tokens_set))
+            for mode in ("none", "all"):
+                check_batch(lib, tok, reference, texts, mode, check_decode)
     finally:
         destroy(tok)
 
