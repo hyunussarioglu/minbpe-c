@@ -45,6 +45,15 @@ and five special tokens. See the [tiktoken encoding definition](https://github.c
 The SHA-256 digest of the original `cl100k_base.tiktoken` file is
 `223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7`.
 
+`models/o200k_base.model` and `models/o200k_base.byteshuffle` represent
+OpenAI's [o200k_base token ranks](https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken)
+in the same format. The split rules and two special tokens come from the
+[tiktoken encoding definition](https://github.com/openai/tiktoken/blob/0.14.0/tiktoken_ext/openai_public.py#L95-L120).
+The [exporter](tools/export_o200k.py) verifies the SHA-256 digest of
+`o200k_base.tiktoken` before conversion.
+
+`446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d`
+
 ## Wikipedia text
 
 The following text is credited to Wikipedia contributors and shared under
