@@ -1,5 +1,5 @@
 /*
- * Pretrained cl100k_base and o200k_base tokenizers. Both use regex splitting,
+ * Pretrained cl100k_base, o200k_base and r50k_base tokenizers use regex splitting,
  * byte permutations and the same BPE engine. The GPT4Tokenizer name is kept
  * for compatibility. Training and saving are unsupported.
  */
@@ -13,7 +13,7 @@ typedef struct {
     /* Embed RegexTokenizer as the first field so we can reuse its helpers. */
     RegexTokenizer regex;
 
-    /* GPT-4 byte permutation tables: real byte -> shuffled id, and inverse. */
+    /* Byte permutation tables: real byte -> shuffled id, and inverse. */
     int byte_shuffle[256];
     int inverse_byte_shuffle[256];
 } GPT4Tokenizer;
@@ -23,8 +23,8 @@ GPT4Tokenizer* gpt4_tokenizer_create(void);
 void gpt4_tokenizer_destroy(GPT4Tokenizer *tok);
 
 /* Load a .model and its 256-entry .byteshuffle table. Use the gpt4 pair
- * for cl100k_base or the o200k_base pair for o200k_base. The model contents
- * select the encoding. On failure any previously loaded model stays active. */
+ * for cl100k_base. For o200k_base and r50k_base the stem is the encoding
+ * name. On failure any previously loaded model stays active. */
 bool gpt4_tokenizer_load(GPT4Tokenizer *tok,
                          const char *model_file,
                          const char *shuffle_file);

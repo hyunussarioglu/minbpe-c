@@ -42,5 +42,5 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y libpcre2-dev
           python -m pip install tiktoken==0.14.0
-      - name: Check both pretrained vocabularies and batch results
+      - name: Reproduce the bundled models and check all vocabularies and batches
         run: make test-tiktoken PYTHON=python

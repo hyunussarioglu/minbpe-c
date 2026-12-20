@@ -63,6 +63,7 @@ ModelKind pretrained_kind(const Tokenizer *base) {
     static const SpecialToken o200k[] = {
         {"<|endoftext|>", 199999}, {"<|endofprompt|>", 200018}
     };
+    static const SpecialToken r50k[] = {{"<|endoftext|>", 50256}};
     if (has_specials(base, cl100k, sizeof(cl100k) / sizeof(*cl100k)))
         return base->num_merges == 100000 && base->pattern[0] ? MODEL_CL100K : MODEL_INVALID;
     /* A custom model may reuse both o200k special IDs. Check its pattern
@@ -75,6 +76,16 @@ ModelKind pretrained_kind(const Tokenizer *base) {
             base->num_merges != 199742) return MODEL_INVALID;
         return MODEL_O200K;
     }
+    /* A custom model can have 50,000 merges and the same end-of-text ID.
+     * GPT-2 starts by merging " t" after byte shuffling. The raw bytes
+     * 0xdc 0x53 cannot occur together in a UTF-8 training corpus. */
+    bool first_pair = base->num_merges && base->merges[0].pair.first == 220 &&
+                      base->merges[0].pair.second == 83;
+    bool r50k_pattern = !strcmp(base->pattern, R50K_SPLIT_PATTERN);
+    bool r50k_special = has_specials(base, r50k, 1);
+    if (r50k_pattern && r50k_special && base->num_merges == 50000)
+        return first_pair && base->num_special_tokens == 1 ? MODEL_R50K : MODEL_INVALID;
+    if (first_pair && (r50k_pattern || r50k_special)) return MODEL_INVALID;
     return MODEL_CUSTOM;
 }
 

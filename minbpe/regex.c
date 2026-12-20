@@ -7,7 +7,7 @@
 
 /* Keep the v1 pattern verbatim when saving. PCRE2's \s also includes
  * U+180E, which is not Unicode White_Space. Spell out the class only
- * when compiling the built-in pattern so custom regexes keep PCRE2 semantics. */
+ * for built-in patterns so custom regexes keep PCRE2 semantics. */
 #define GPT4_PREFIX "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+|\\p{N}{1,3}| ?[^"
 #define WS_CHARS "\\p{Z}\\x09-\\x0D\\x{85}"
 #define WS "[" WS_CHARS "]"
@@ -31,11 +31,25 @@ static const char O200K_PCRE_PATTERN[] =
     O200K_PREFIX WS_CHARS "\\p{L}\\p{N}]+[\\r\\n/]*|" WS "*[\\r\\n]+|"
     WS "+(?![^" WS_CHARS "])|" WS "+";
 
+/* GPT-2 contractions are case-sensitive. Numbers may span any number of digits. */
+#define R50K_PREFIX "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++| ?[^"
+const char R50K_SPLIT_PATTERN[] =
+    R50K_PREFIX "\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s";
+static const char R50K_PCRE_PATTERN[] =
+    R50K_PREFIX WS_CHARS "\\p{L}\\p{N}]++|" WS "++$|" WS "+(?![^" WS_CHARS "])|" WS;
+
+static const char *builtin_pattern(const char *pattern) {
+    if (!strcmp(pattern, GPT4_SPLIT_PATTERN)) return GPT4_PCRE_PATTERN;
+    if (!strcmp(pattern, O200K_SPLIT_PATTERN)) return O200K_PCRE_PATTERN;
+    if (!strcmp(pattern, R50K_SPLIT_PATTERN)) return R50K_PCRE_PATTERN;
+    return NULL;
+}
+
 static pcre2_code *compile_pattern(const char *pattern) {
     int error;
     PCRE2_SIZE offset;
-    if (!strcmp(pattern, GPT4_SPLIT_PATTERN)) pattern = GPT4_PCRE_PATTERN;
-    else if (!strcmp(pattern, O200K_SPLIT_PATTERN)) pattern = O200K_PCRE_PATTERN;
+    const char *builtin = builtin_pattern(pattern);
+    if (builtin) pattern = builtin;
     /* Forbid \C so a match can never end in the middle of a UTF-8 character. */
     return pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED,
                          PCRE2_UTF | PCRE2_UCP | PCRE2_NEVER_BACKSLASH_C,
@@ -98,7 +112,7 @@ bool regex_prepare_pattern(Tokenizer *tok) {
 #ifndef MINBPE_NO_JIT
     /* PCRE2 uses the interpreter if JIT is unavailable. Restrict JIT to
      * built-in patterns so custom patterns retain their match limits. */
-    if (!strcmp(tok->pattern, GPT4_SPLIT_PATTERN) || !strcmp(tok->pattern, O200K_SPLIT_PATTERN))
+    if (builtin_pattern(tok->pattern))
         (void)pcre2_jit_compile(pattern->code, PCRE2_JIT_COMPLETE);
 #endif
     strcpy(pattern->source, tok->pattern);

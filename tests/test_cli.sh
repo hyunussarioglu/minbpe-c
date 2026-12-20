@@ -124,6 +124,42 @@ cp "$root/models/gpt4.model" o200k_base.model
 cp "$root/models/gpt4.byteshuffle" o200k_base.byteshuffle
 MINBPE_MODEL_DIR="$PWD" reject encode --model o200k_base hello
 
+# r50k_base has a single special. The gpt2 alias uses the same assets.
+expect_line '31373 995' encode --model r50k_base 'hello world'
+expect_line '31373 995' encode --model gpt2 'hello world'
+expect_line '27 91 437 1659 5239 91 29' encode --model r50k_base '<|endoftext|>'
+expect_line '8' count --model r50k_base --allowed-special none_raise '<|endofprompt|>'
+reject encode --model gpt2 --allowed-special none_raise '<|endoftext|>'
+reject decode --model r50k_base 50257
+printf 'hello<|endoftext|> world\n\n你好\n' >records
+printf '31373 50256 995\n\n19526 254 25001 121\n' >expected
+"$cli" encode --model gpt2 --allowed-special all --lines <records >batch.ids
+cmp expected batch.ids
+"$cli" decode --model r50k_base --lines <batch.ids >decoded
+cmp records decoded
+
+cp "$root/models/r50k_base.model" legacy.model
+reject encode --model legacy.model hello
+cp "$root/models/r50k_base.byteshuffle" legacy.byteshuffle
+expect_line '31373' encode --model legacy.model hello
+sed '$d' "$root/models/r50k_base.model" >legacy.model
+reject encode --model legacy.model hello
+sed '4s/50256/50257/' "$root/models/r50k_base.model" >legacy.model
+reject encode --model legacy.model hello
+sed '2s/.*/./' "$root/models/r50k_base.model" >legacy.model
+reject encode --model legacy.model hello
+# Reusing the GPT-2 pattern and special in a small custom model is valid.
+head -n 4 "$root/models/r50k_base.model" >custom.model
+printf '97 97\n' >>custom.model
+expect_line '256 50256' encode --model custom.model --allowed-special all 'aa<|endoftext|>'
+# A custom model may also have 50,000 merges and the same end-of-text ID.
+printf 'minbpe v1\n.+\n1\n<|endoftext|> 50256\n' >custom.model
+awk 'BEGIN { for (i = 0; i < 50000; i++) print int(i / 256), i % 256 }' >>custom.model
+expect_line '25185 50256' encode --model custom.model --allowed-special all 'aa<|endoftext|>'
+cp "$root/models/gpt4.model" r50k_base.model
+cp "$root/models/gpt4.byteshuffle" r50k_base.byteshuffle
+MINBPE_MODEL_DIR="$PWD" reject encode --model gpt2 hello
+
 # Exact byte comparisons also catch extra newlines and truncated NULs.
 printf '\000A\000' >expected
 "$cli" decode --model basic.model 0 65 0 >decoded

@@ -1,6 +1,7 @@
 # Preserve model bytes and benchmark text on checkouts with autocrlf.
 models/gpt4.* text eol=lf
 models/o200k_base.* text eol=lf linguist-generated=true
+models/r50k_base.* text eol=lf linguist-generated=true
 tests/taylorswift.txt text eol=lf
 tests/*.sh text eol=lf
 
