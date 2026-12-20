@@ -14,6 +14,14 @@ cd "$tmp"
 ${MAKE:-make} -C "$name" all test
 ${MAKE:-make} -C "$name" install DESTDIR="$PWD/stage" PREFIX=/usr
 prefix=$PWD/stage/usr
+docs=$prefix/share/doc/minbpe-c
+for doc in LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md; do
+    cmp "$name/$doc" "$docs/$doc"
+done
+grep -Fxq "## $version" "$docs/CHANGELOG.md" || {
+    echo "Missing changelog entry for $version" >&2
+    exit 1
+}
 for asset in gpt4.model gpt4.byteshuffle; do
     cmp "$name/models/$asset" "$prefix/share/minbpe/$asset"
 done
@@ -32,6 +40,15 @@ cmp expected ids
 printf 'hello world' >expected
 "$cli" decode <ids >decoded
 cmp expected decoded
+
+# Exercise line mode with the installed model, an empty row and a special.
+printf 'hello world\n\n<|endoftext|>\n' >records
+printf '2\n0\n1\n' >expected
+"$cli" count --lines --allowed-special all <records >actual
+cmp expected actual
+"$cli" encode --lines --allowed-special all <records >ids
+"$cli" decode --lines <ids >decoded
+cmp records decoded
 
 cat >consumer.c <<'EOF'
 #include <minbpe/basic.h>
