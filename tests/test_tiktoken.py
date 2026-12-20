@@ -1,0 +1,138 @@
+"""Compare the bundled GPT-4 tokenizer with tiktoken. Run with make test-tiktoken."""
+
+import ctypes as C
+import random
+from string import ascii_lowercase
+
+Ptr, Bytes, Size, Ids = C.c_void_p, C.c_char_p, C.c_size_t, C.POINTER(C.c_int)
+
+
+class Text(C.Structure):
+    _fields_ = [("data", Bytes), ("len", Size)]
+
+
+class Batch(C.Structure):
+    _fields_ = [("ids", Ids), ("offsets", C.POINTER(Size)), ("count", Size)]
+
+
+def bind(lib, name, result, *args):
+    func = getattr(lib, name)
+    func.restype, func.argtypes = result, args
+    return func
+
+
+def examples(specials):
+    # Mix complete and partial spellings with hard boundaries and whitespace.
+    pieces = [
+        "\0", "!", "\r", "\n", "\t", "\0\0", "aa", "Ö", "İ", "é", "🍀", "ð",
+        "\u180e", "\xa0", "\u3000", "  ", "👩‍💻", "123", "alpha", "\U0010ffff",
+        "العربية", "你好", "<|endof", *sorted(specials),
+    ]
+    rng = random.Random(73)
+    for _ in range(5000):
+        yield "".join(rng.choices(pieces, k=rng.randrange(50)))
+    yield "".join(rng.choices(ascii_lowercase, k=32768))
+    yield from ["", "ab" * 20000, "\0" * 3000, "a" * 40000, "a\0b\0c", "\t" * 4096,
+                "😀" * 1000, "<|endof", "text|>", "don't I'LL 1234567\r\n", "".join(sorted(specials))]
+
+
+def decoder(lib, tok):
+    decode = bind(lib, "gpt4_tokenizer_decode_n", C.c_int, Ptr, Ids, Size,
+                  C.POINTER(Ptr), C.POINTER(Size))
+    free = bind(C.CDLL(None), "free", None, Ptr)
+
+    def check(ids, expected, where):
+        values = (C.c_int * len(ids))(*ids)
+        output, length = Ptr(), Size()
+        status = decode(tok, values, len(ids), C.byref(output), C.byref(length))
+        try:
+            if expected is None:
+                if not status or output or length.value:
+                    raise SystemExit(f"{where} was not rejected cleanly")
+            elif (status or not output or length.value != len(expected) or
+                  C.string_at(output, length.value) != expected):
+                raise SystemExit(f"{where}: decoded bytes differ from {expected[:80]!r}")
+        finally:
+            free(output)
+
+    return check
+
+
+def check_batch(lib, tok, reference, texts, mode, check_decode):
+    encode = bind(lib, "gpt4_tokenizer_encode_batch", C.c_int, Ptr, C.POINTER(Text),
+                  Size, Bytes, C.POINTER(Batch), C.POINTER(Size))
+    release = bind(lib, "minbpe_batch_free", None, C.POINTER(Batch))
+    message = bind(lib, "minbpe_status_string", Bytes, C.c_int)
+    data = [text.encode() for text in texts]
+    rows = (Text * len(data))(*(Text(buf, len(buf)) for buf in data))
+    batch, failed = Batch(), Size()
+    status = encode(tok, rows, len(rows), mode.encode(), C.byref(batch), C.byref(failed))
+    try:
+        if status:
+            where = f"row {failed.value}" if failed.value < len(rows) else "batch"
+            raise SystemExit(f"{mode} {where}: {message(status).decode()}")
+        if (batch.count != len(rows) or not batch.ids or not batch.offsets or
+                batch.offsets[0] != 0 or failed.value != Size(-1).value):
+            raise SystemExit(f"{mode}: invalid batch result")
+        start = 0
+        for i, text in enumerate(texts):
+            ids = (reference.encode_ordinary(text) if mode == "none"
+                   else reference.encode(text, allowed_special="all"))
+            end = start + len(ids)
+            if batch.offsets[i + 1] != end:
+                raise SystemExit(f"{mode} row {i}: expected offset {end}, got "
+                                 f"{batch.offsets[i + 1]} for {text[:80]!r}")
+            actual = batch.ids[start:end]
+            if actual != ids:
+                j = next(j for j, token in enumerate(actual) if token != ids[j])
+                raise SystemExit(f"{mode} row {i} token {j}: expected {ids[j]}, got "
+                                 f"{actual[j]} for {text[:80]!r}")
+            check_decode(actual, data[i], f"{mode} row {i}")
+            start = end
+        print(f"{mode}: {len(rows):,} rows, {start:,} IDs match cl100k_base, all rows round-trip")
+    finally:
+        release(C.byref(batch))
+
+
+def check_vocabulary(reference, check_decode):
+    # Single IDs may decode to a partial UTF-8 character or a literal NUL.
+    valid = gaps = 0
+    for token in range(reference.n_vocab):
+        try:
+            expected = reference.decode_single_token_bytes(token)
+            valid += 1
+        except KeyError:  # cl100k_base has holes between the special IDs.
+            expected = None
+            gaps += 1
+        check_decode([token], expected, f"ID {token}")
+    print(f"Vocabulary: {valid:,} IDs match byte for byte, {gaps} unused IDs rejected")
+
+
+def main():
+    try:
+        import tiktoken
+    except ModuleNotFoundError as error:
+        if error.name != "tiktoken":
+            raise
+        raise SystemExit("Install the reference with python3 -m pip install tiktoken==0.14.0")
+
+    reference = tiktoken.get_encoding("cl100k_base")
+    lib = C.CDLL("./libminbpe.so")
+    create = bind(lib, "gpt4_tokenizer_create", Ptr)
+    load = bind(lib, "gpt4_tokenizer_load", C.c_bool, Ptr, Bytes, Bytes)
+    destroy = bind(lib, "gpt4_tokenizer_destroy", None, Ptr)
+    tok = create()
+    try:
+        if not tok or not load(tok, b"models/gpt4.model", b"models/gpt4.byteshuffle"):
+            raise SystemExit("Failed to load the bundled GPT-4 tokenizer")
+        check_decode = decoder(lib, tok)
+        check_vocabulary(reference, check_decode)
+        texts = list(examples(reference.special_tokens_set))
+        for mode in ("none", "all"):
+            check_batch(lib, tok, reference, texts, mode, check_decode)
+    finally:
+        destroy(tok)
+
+
+if __name__ == "__main__":
+    main()

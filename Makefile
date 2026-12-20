@@ -84,8 +84,18 @@ sanitize: $(SOURCES) $(HEADERS) $(TEST_SRC) cli.c | bin
 libminbpe.so: $(SOURCES) $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ $(SOURCES) $(LDLIBS)
 
+# Optional reference check. The normal tests run offline.
+test-tiktoken: libminbpe.so
+	$(PYTHON) tests/test_tiktoken.py
+
 benchmark: libminbpe.so
 	$(PYTHON) benchmarks/compare.py $(BENCH_ARGS)
+
+benchmarks/batch: benchmarks/batch.c libminbpe.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+benchmark-batch: benchmarks/batch
+	./benchmarks/batch
 
 # Linux reports peak resident memory per process in KiB.
 benchmarks/training_memory: benchmarks/training_memory.c $(OBJECTS)
@@ -117,7 +127,7 @@ distcheck: dist
 # Clean
 clean:
 	rm -f bin/minbpe bin/minbpe.exe bin/minbpe-sanitize bin/minbpe-sanitize.exe libminbpe.a
-	rm -f minbpe/*.o tests/*.o *.o train test_tokenizer test_sanitize libminbpe.so benchmarks/training_memory
+	rm -f minbpe/*.o tests/*.o *.o train test_tokenizer test_sanitize libminbpe.so benchmarks/batch benchmarks/training_memory
 	# Only remove models produced by this repo's training binary.
 	# Keep pretrained/checked-in assets like models/gpt4.model.
 	rm -f models/basic.model models/basic.vocab
@@ -125,4 +135,4 @@ clean:
 	rm -f test_tokenizer_tmp* test_tokenizer_empty_tmp*
 
 # Phony targets
-.PHONY: all clean test sanitize benchmark benchmark-memory install dist distcheck
+.PHONY: all clean test test-tiktoken sanitize benchmark benchmark-batch benchmark-memory install dist distcheck

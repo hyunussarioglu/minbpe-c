@@ -754,32 +754,63 @@ static int test_gpt4_batch(void) {
     ASSERT(!decoded && !len, "Unloaded model returned text");
     ASSERT(gpt4_tokenizer_load(tok, "models/gpt4.model", "models/gpt4.byteshuffle"), "Load failed");
 
-    const char mixed[] = "hello\0<|endoftext|>世界\n\0";
-    const int expected[] = {15339, 188, 100257, 3574, 244, 98220, 198, 188}; /* cl100k_base */
-    const MinbpeText rows[] = {{"hello", 5}, {NULL, 0}, {mixed, sizeof(mixed) - 1}, {"", 0}};
+    const int unused = 100256; /* Gap between the last merge and first special. */
+    ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, &unused, 1, &decoded, &len), MINBPE_UNKNOWN_ID);
+    ASSERT(!decoded && !len, "Unused GPT-4 ID returned text");
+
+    /* Adjacent spans of the same string cannot form a special across rows. */
+    const char split[] = "<|endoftext|>", mixed[] = "hello\0<|endoftext|>世界\n\0", emoji[] = "👩‍💻";
+    const MinbpeText rows[] = {
+        {NULL, 0}, {"hello", 5}, {split, 7}, {split + 7, 6}, {"", 0},
+        {mixed, sizeof(mixed) - 1}, {emoji, sizeof(emoji) - 1}, {"", 0}
+    };
+    /* Per-row cl100k_base results from tiktoken 0.14.0. */
+    const int ordinary[] = {
+        15339, 27, 91, 408, 1073, 1342, 91, 29,
+        15339, 188, 27, 91, 8862, 728, 428, 91, 29, 3574, 244, 98220, 198, 188,
+        9468, 239, 102, 378, 235, 93273, 119
+    };
+    const int specials[] = {
+        15339, 27, 91, 408, 1073, 1342, 91, 29,
+        15339, 188, 100257, 3574, 244, 98220, 198, 188,
+        9468, 239, 102, 378, 235, 93273, 119
+    };
+    const struct {
+        const char *mode;
+        const int *ids;
+        size_t count, offsets[ARRAY_SIZE(rows) + 1];
+    } expected[] = {
+        {"none", ordinary, ARRAY_SIZE(ordinary), {0, 0, 1, 5, 8, 8, 22, 29, 29}},
+        {"all", specials, ARRAY_SIZE(specials), {0, 0, 1, 5, 8, 8, 16, 23, 23}}
+    };
     MinbpeBatch batch = {0};
-    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), "all", &batch, &failed),
-                  MINBPE_OK);
-    ASSERT(failed == SIZE_MAX && batch.count == ARRAY_SIZE(rows) && batch.ids && batch.offsets &&
-           batch.offsets[0] == 0, "Invalid GPT-4 batch");
-    for (size_t row = 0; row < batch.count; row++) {
-        MinbpeText input = rows[row];
-        ASSERT_STATUS(gpt4_tokenizer_encode_n(tok, input.data, input.len, "all", &ids, &n), MINBPE_OK);
-        ASSERT(ids && batch.offsets[row + 1] == batch.offsets[row] + n &&
-               !memcmp(batch.ids + batch.offsets[row], ids, n * sizeof(*ids)), "Scalar/batch mismatch");
-        if (row == 2) {
-            ASSERT_INT_ARRAY_EQUAL(ids, n, expected, ARRAY_SIZE(expected), "Wrong embedded NUL IDs");
+    for (size_t k = 0; k < ARRAY_SIZE(expected); k++) {
+        const char *mode = expected[k].mode;
+        ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), mode, &batch, &failed),
+                      MINBPE_OK);
+        ASSERT(failed == SIZE_MAX && batch.count == ARRAY_SIZE(rows) && batch.ids && batch.offsets,
+               "Invalid GPT-4 batch");
+        ASSERT(!memcmp(batch.offsets, expected[k].offsets, sizeof(expected[k].offsets)),
+               "GPT-4 batch offsets differ from tiktoken");
+        ASSERT_INT_ARRAY_EQUAL(batch.ids, batch.offsets[batch.count], expected[k].ids,
+                               expected[k].count, "GPT-4 batch IDs differ from tiktoken");
+        for (size_t row = 0; row < batch.count; row++) {
+            MinbpeText input = rows[row];
+            ASSERT_STATUS(gpt4_tokenizer_encode_n(tok, input.data, input.len, mode, &ids, &n),
+                          MINBPE_OK);
+            ASSERT(ids && batch.offsets[row + 1] == batch.offsets[row] + n &&
+                   !memcmp(batch.ids + batch.offsets[row], ids, n * sizeof(*ids)), "Scalar/batch mismatch");
+            ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, n ? ids : NULL, n, &decoded, &len), MINBPE_OK);
+            ASSERT(decoded && len == input.len && !decoded[len] &&
+                   (!len || !memcmp(decoded, input.data, len)), "GPT-4 byte round-trip failed");
+            free(ids);
+            free(decoded);
         }
-        ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, n ? ids : NULL, n, &decoded, &len), MINBPE_OK);
-        ASSERT(decoded && len == input.len && !decoded[len] &&
-               (!len || !memcmp(decoded, input.data, len)), "GPT-4 byte round-trip failed");
-        free(ids);
-        free(decoded);
+        minbpe_batch_free(&batch);
     }
-    minbpe_batch_free(&batch);
     ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), "none_raise", &batch, &failed),
                   MINBPE_DISALLOWED_SPECIAL);
-    ASSERT(failed == 2 && !batch.ids && !batch.offsets && !batch.count, "Missed special after NUL");
+    ASSERT(failed == 5 && !batch.ids && !batch.offsets && !batch.count, "Missed special after NUL");
     gpt4_tokenizer_destroy(tok);
     return TEST_PASSED;
 }

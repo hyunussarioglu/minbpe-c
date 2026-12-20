@@ -536,7 +536,51 @@ They cover:
 
 Run `make test` for a normal build or `make sanitize` with GCC or Clang on Linux.
 
+#### Check compatibility with tiktoken
+
+`make test` runs offline and includes fixed `cl100k_base` examples for
+ordinary text, special tokens and batch boundaries. For a full comparison
+on Linux, run the following commands in a Python environment. The first run
+may download the reference encoding.
+
+```sh
+python3 -m pip install tiktoken==0.14.0
+make test-tiktoken
+```
+
+[The reference test](tests/test_tiktoken.py) compares decoded bytes for all
+100,261 assigned IDs, including individual tokens that contain only part of
+a UTF-8 character. It also checks rejection of all 16 unused IDs.
+
+The test encodes 5,012 independent rows in both `none` and `all` modes.
+It compares every ID and row offset with tiktoken, then checks each decoded
+row against the original bytes. Cases include multilingual text, NULs,
+emoji, long runs and special-token spellings split between adjacent rows.
+GitHub Actions runs this check separately on pull requests and manual runs.
+
 ### Benchmarks
+
+#### Native batch encoding
+
+[The C benchmark](benchmarks/batch.c) compares 10,000 calls to
+`gpt4_tokenizer_encode_n` with one call to `gpt4_tokenizer_encode_batch`
+on the same 10,000 inputs. Both paths keep the results until the entire
+batch is ready. Timings include output allocation and exclude model loading,
+input preparation, verification and cleanup.
+
+| 10,000 rows | Tokens | Scalar calls | One batch |
+| --- | ---: | ---: | ---: |
+| 42-byte prompt, `none` | 90,000 | 12.62 ms | 11.33 ms |
+| Mixed short rows, `all` | 65,000 | 6.33 ms | 5.84 ms |
+
+The prompt is the same one used in the CLI benchmark below. The mixed case
+cycles through eight inputs including empty text, an embedded NUL, a special
+token, Chinese, Turkish, emoji, C code and JSON. These results describe short,
+repeated inputs on one Linux CPU. The benchmark alternates which path runs
+first and checks every ID and offset after each pair of runs. Each invocation
+reports the median of seven runs after a warm-up. The table shows the median
+of three invocations. The small differences can reverse between runs,
+especially for mixed inputs. Run `make benchmark-batch` to measure your machine.
 
 #### Reusing compiled PCRE2 patterns
 
@@ -605,6 +649,7 @@ The test machine ran Debian 13 on an AMD EPYC 9V74 cloud CPU with GCC 14.2 (`-O2
 ```bash
 # Linux, offline with the Python standard library
 make bin/minbpe benchmark BENCH_ARGS="--suite --train --batch-cli ./bin/minbpe"
+make benchmark-batch
 make benchmark-memory
 
 # Optional Python comparison. The first run may download cl100k_base.

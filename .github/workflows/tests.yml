@@ -1,5 +1,5 @@
 name: Tokenizer tests
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
@@ -24,7 +24,23 @@ jobs:
         run: make -B test CFLAGS="-Wall -Wextra -O2 -std=c99 -DMINBPE_WIDE_POSITIONS -DMINBPE_NO_JIT"
       - name: Exercise the offline benchmarks
         if: matrix.compiler == 'gcc'
-        run: make -B bin/minbpe benchmark benchmark-memory BENCH_ARGS="--suite --train --batch-cli ./bin/minbpe"
+        run: make -B bin/minbpe benchmark benchmark-batch benchmark-memory BENCH_ARGS="--suite --train --batch-cli ./bin/minbpe"
       - name: Test source archive and staged install
         if: matrix.compiler == 'gcc'
         run: make distcheck
+
+  tiktoken:
+    # Keep the network-dependent reference check separate from the offline tests.
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PCRE2 and the reference tokenizer
+        run: |
+          sudo apt-get update && sudo apt-get install -y libpcre2-dev
+          python -m pip install tiktoken==0.14.0
+      - name: Check the cl100k_base vocabulary and batch results
+        run: make test-tiktoken PYTHON=python

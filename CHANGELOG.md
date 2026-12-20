@@ -14,6 +14,9 @@
   return a `MinbpeStatus`. Batch errors can identify the failing row.
 - Report specific encoding and decoding errors in the CLI. Reject malformed
   UTF-8 in special-token names during registration and model loading.
+- Check the complete `cl100k_base` vocabulary and batch results against
+  tiktoken with `make test-tiktoken`. The standard tests stay offline.
+- Compare native scalar and batch encoding with `make benchmark-batch`.
 
 ## 1.0.0
 
