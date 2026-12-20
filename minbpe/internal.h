@@ -9,8 +9,9 @@ bool regex_prepare_pattern(Tokenizer *tok);
 bool regex_special_valid(const char *name);
 void regex_free_pattern(struct MinbpePattern *pattern);
 bool tokenizer_save_new(Tokenizer *tok, const char *file_prefix);
-typedef enum { MODEL_CUSTOM, MODEL_CL100K, MODEL_O200K, MODEL_INVALID } ModelKind;
+typedef enum { MODEL_CUSTOM, MODEL_CL100K, MODEL_O200K, MODEL_R50K, MODEL_INVALID } ModelKind;
 extern const char O200K_SPLIT_PATTERN[];
+extern const char R50K_SPLIT_PATTERN[];
 ModelKind pretrained_kind(const Tokenizer *base);
 bool pretrained_read_shuffle(const char *path, int shuffle[256], int inverse[256]);
 void tokenizer_swap(Tokenizer *a, Tokenizer *b);
@@ -44,7 +45,7 @@ static inline size_t pair_slot(const MergeEntry *merges, const int *index, size_
 size_t encode_chunk(const Tokenizer *tok, const uint8_t *bytes, size_t n,
                     const int *shuffle, int *ids);
 
-/* Only Basic bypasses regex splitting. Only GPT-4 supplies a shuffle. */
+/* Only Basic bypasses regex splitting. Pretrained models supply a shuffle. */
 typedef enum {
     ENCODE_BYTES, ENCODE_ORDINARY, ENCODE_SPECIAL, ENCODE_REJECT_SPECIAL, ENCODE_INVALID
 } EncodeMode;

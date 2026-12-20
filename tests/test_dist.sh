@@ -22,8 +22,10 @@ grep -Fxq "## $version" "$docs/CHANGELOG.md" || {
     echo "Missing changelog entry for $version" >&2
     exit 1
 }
-for asset in gpt4.model gpt4.byteshuffle o200k_base.model o200k_base.byteshuffle; do
-    cmp "$name/models/$asset" "$prefix/share/minbpe/$asset"
+for stem in gpt4 o200k_base r50k_base; do
+    for asset in "$stem.model" "$stem.byteshuffle"; do
+        cmp "$name/models/$asset" "$prefix/share/minbpe/$asset"
+    done
 done
 
 # Neither the working directory nor the environment should supply the model.
@@ -41,24 +43,50 @@ printf 'hello world' >expected
 "$cli" decode <ids >decoded
 cmp expected decoded
 
-# Exercise line mode with the installed model, an empty row and a special.
+# Exercise each installed encoding with an empty row and a special.
 printf 'hello world\n\n<|endoftext|>\n' >records
-printf '2\n0\n1\n' >expected
-"$cli" count --lines --allowed-special all <records >actual
-cmp expected actual
-"$cli" encode --lines --allowed-special all <records >ids
-"$cli" decode --lines <ids >decoded
-cmp records decoded
-
-printf '24912 2375\n' >expected
-"$cli" encode --model o200k_base 'hello world' >actual
+printf '2\n0\n1\n' >counts
+check_lines() {
+    printf '%s\n\n%s\n' "$1" "$2" >expected
+    shift 2
+    "$cli" count "$@" --lines --allowed-special all <records >actual
+    cmp counts actual
+    "$cli" encode "$@" --lines --allowed-special all <records >ids
+    cmp expected ids
+    "$cli" decode "$@" --lines <ids >decoded
+    cmp records decoded
+}
+check_lines '15339 1917' 100257
+check_lines '15339 1917' 100257 --model cl100k_base
+check_lines '24912 2375' 199999 --model o200k_base
+check_lines '31373 995' 50256 --model r50k_base
+printf '31373 995\n' >expected
+"$cli" encode --model gpt2 'hello world' >actual
 cmp expected actual
 
 cat >consumer.c <<'EOF'
 #include <minbpe/basic.h>
+#include <minbpe/gpt4.h>
 #include <minbpe/version.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool check_pretrained(GPT4Tokenizer *tok, const char *model, const char *shuffle,
+                             const int expected[3]) {
+    const MinbpeText rows[] = {{"hello world", 11}, {"<|endoftext|>", 13}};
+    MinbpeBatch batch = {0};
+    char *text = NULL;
+    size_t len;
+    bool ok = gpt4_tokenizer_load(tok, model, shuffle) &&
+              gpt4_tokenizer_encode_batch(tok, rows, 2, "all", &batch, NULL) == MINBPE_OK &&
+              batch.count == 2 && batch.offsets[0] == 0 && batch.offsets[1] == 2 &&
+              batch.offsets[2] == 3 && !memcmp(batch.ids, expected, 3 * sizeof(int)) &&
+              gpt4_tokenizer_decode_n(tok, batch.ids, 3, &text, &len) == MINBPE_OK &&
+              len == rows[0].len + rows[1].len && !strcmp(text, "hello world<|endoftext|>");
+    minbpe_batch_free(&batch);
+    free(text);
+    return ok;
+}
 
 int main(int argc, char **argv) {
     if (argc != 2 || strcmp(argv[1], MINBPE_VERSION)) return 1;
@@ -83,11 +111,20 @@ int main(int argc, char **argv) {
     free(decoded);
     free(ids);
     basic_tokenizer_destroy(tok);
+    GPT4Tokenizer *pre = gpt4_tokenizer_create();
+    ok = ok && pre &&
+         check_pretrained(pre, "gpt4.model", "gpt4.byteshuffle", (int[]){15339, 1917, 100257}) &&
+         check_pretrained(pre, "o200k_base.model", "o200k_base.byteshuffle", (int[]){24912, 2375, 199999}) &&
+         check_pretrained(pre, "r50k_base.model", "r50k_base.byteshuffle", (int[]){31373, 995, 50256});
+    gpt4_tokenizer_destroy(pre);
     return !ok;
 }
 EOF
 pcre2_libs=$(pkg-config --libs libpcre2-8 2>/dev/null || echo -lpcre2-8)
 ${CC:-cc} -std=c99 -I"$prefix/include" consumer.c "$prefix/lib/libminbpe.a" \
     ${PCRE2_LDFLAGS:-$pcre2_libs} -lm -o consumer
-./consumer "$version"
+# The external C consumer loads its model pairs from the staged prefix.
+consumer=$PWD/consumer
+cd "$prefix/share/minbpe"
+"$consumer" "$version"
 echo "Distribution tests passed"

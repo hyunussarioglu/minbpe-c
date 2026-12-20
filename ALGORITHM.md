@@ -35,33 +35,37 @@ code point but takes two UTF-8 bytes, `0xC3` and `0xA9`. A token can hold just
 part of a character.
 
 - **Basic** treats the entire input as one chunk. Any adjacent bytes can pair.
-- **Regex** uses [`visit_chunks`](minbpe/regex.c#L113) to split valid UTF-8
+- **Regex** uses [`visit_chunks`](minbpe/regex.c#L127) to split valid UTF-8
   with PCRE2. The pattern `[a-z]+` splits `ab--cd` into `ab`, `--`, and `cd`.
   The unmatched gap survives as its own chunk. Training pools counts across
   chunks, but a pair can never cross a boundary. The two hyphens can merge
   with each other, while `b` and the first hyphen stay separate.
-- **`GPT4Tokenizer`** [loads](minbpe/gpt4.c#L88) the split pattern, special
-  tokens and merges for [`cl100k_base`](models/gpt4.model) or
-  [`o200k_base`](models/o200k_base.model). Each model's `.byteshuffle`
-  file maps bytes to starting IDs. In both models a space (byte 32)
-  becomes ID 220, and the first merge combines two spaces into ID 256.
-  The same text can produce different IDs. For example, `hello` is
-  15339 in `cl100k_base` and 24912 in `o200k_base`.
+- **`GPT4Tokenizer`** [loads](minbpe/gpt4.c#L99) the split pattern, special
+  tokens and merges for [`cl100k_base`](models/gpt4.model),
+  [`o200k_base`](models/o200k_base.model) or [`r50k_base`](models/r50k_base.model).
+  Each model's `.byteshuffle` file maps bytes to starting IDs. A space (byte
+  32) becomes ID 220 in all three. The first merge gives ID 256 to two
+  spaces in `cl100k_base` and `o200k_base`. In `r50k_base` it combines a
+  space with a lowercase `t`.
 
-The [`o200k_base` exporter](tools/export_o200k.py) reconstructs each merge
-from the published token ranks. It splits the token into bytes and applies
-the lowest-ranked earlier merge, breaking ties left to right, until two
-parts remain. Their IDs are the merge pair for that token. The two word
-rules in the split pattern share an optional contraction suffix. Writing
-that suffix once keeps the pattern within the v1 format's 255-byte limit.
+The [exporter](tools/export_model.py) reconstructs each merge from the
+published token ranks. It splits the token into bytes and applies the
+lowest-ranked earlier merge, breaking ties left to right, until two parts
+remain. Their IDs are the merge pair for that token.
+
+The split rules also differ. GPT-2 matches lowercase contractions and
+keeps runs of digits together. For example, `00000000` forms one chunk
+in `r50k_base` and three in the other encodings. The two word rules in
+`o200k_base` share an optional contraction suffix. Writing that suffix once
+keeps the pattern within the v1 format's 255-byte limit.
 
 Regex and pretrained tokenizers keep the compiled PCRE2 pattern with the model.
 Encoding and training reuse that code and allocate separate match data for
-each call. Both built-in patterns use PCRE2's just-in-time compiler when
+each call. All three built-in patterns use PCRE2's just-in-time compiler when
 available. Custom patterns use the interpreter. Each new subject, including
 the text after a special token, starts with UTF-8 validation.
 
-For Regex and pretrained tokenizers, [`encode_row`](minbpe/regex.c#L306) handles registered
+For Regex and pretrained tokenizers, [`encode_row`](minbpe/regex.c#L320) handles registered
 special tokens before splitting ordinary text. `"all"` emits the longest
 match at each position as one explicit ID. `"none"` treats the spelling as
 ordinary text. `"none_raise"` rejects input containing a registered special.
@@ -150,5 +154,5 @@ In [the test suite](tests/test_tokenizer.c), `test_training_against_recount`
 checks each training choice against a fresh count. `test_long_encoding`
 compares the encoder with a simple loop over every rule in rank order.
 `test_regex_training_boundaries` checks the handling of gaps.
-`test_gpt4_reference_ids` and `test_o200k_base` check exact IDs against
-recorded examples for each pretrained encoding.
+`test_gpt4_reference_ids`, `test_o200k_base` and `test_r50k_base` check
+exact IDs against recorded examples for each pretrained encoding.

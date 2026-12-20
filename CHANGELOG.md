@@ -2,14 +2,17 @@
 
 ## Unreleased
 
-- Use `--model o200k_base` for offline encoding, counting and decoding,
-  including `--lines`. The default remains `cl100k_base`, selectable by
-  either `--model cl100k_base` or `--model gpt4`.
-- Load the new model pair through `gpt4_tokenizer_load` for single inputs
+- Use `--model o200k_base` or `--model r50k_base` (alias `gpt2`) for offline
+  encoding, counting and decoding, including `--lines`. The default remains
+  `cl100k_base`, selectable by either `--model cl100k_base` or `--model gpt4`.
+- Load the new model pairs through `gpt4_tokenizer_load` for single inputs
   and batches. The public struct layout, training limit and `minbpe v1`
   file format are unchanged.
-- Install both pretrained model pairs and the [roadmap](ROADMAP.md).
-  Verify both vocabularies and batch results with `make test-tiktoken`.
+- Install all three pretrained model pairs and the [roadmap](ROADMAP.md).
+  `make distcheck` exercises each through the installed CLI and C library.
+- Rebuild all three models with [the exporter](tools/export_model.py).
+  `make test-tiktoken` checks that the files reproduce byte for byte and
+  verifies each vocabulary and batch results.
 
 ## 1.1.0
 

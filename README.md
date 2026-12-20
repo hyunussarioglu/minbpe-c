@@ -2,8 +2,8 @@
 
 A C99 library and command-line tool for byte-level byte pair encoding (BPE),
 based on [Andrej Karpathy's minbpe](https://github.com/karpathy/minbpe).
-Train a tokenizer on your own text or use `cl100k_base` or `o200k_base`
-[offline](#pretrained-encodings).
+Train a tokenizer on your own text or use [a pretrained encoding](#pretrained-encodings)
+offline. Choose from `cl100k_base`, `o200k_base` and `r50k_base` (GPT-2).
 
 [Installation](#building-and-installing) · [How BPE works](ALGORITHM.md) ·
 [C API](#length-aware-c-api-and-batch-encoding) ·
@@ -81,18 +81,20 @@ input record at a time. If a record fails, earlier output may already have
 been written and the diagnostic identifies the input line.
 
 Without `--lines`, the CLI buffers the full input in memory. Input cannot contain a NUL byte. Regex and
-both pretrained encodings require valid UTF-8. Diagnostics go to standard error. Exit status is
+all pretrained encodings require valid UTF-8. Diagnostics go to standard error. Exit status is
 zero on success, 2 for invalid arguments and 1 for processing failures.
 
 ### Pretrained encodings
 
-Build from this checkout to try `o200k_base`. The v1.1.0 release includes
-only `cl100k_base`. Both encodings work offline and support `--lines`.
+Build from this checkout to try `o200k_base` or `r50k_base`. The v1.1.0
+release includes only `cl100k_base`. All three work offline with `--lines`.
 Use the same encoding for both directions because the IDs differ.
 
 ```sh
 ./bin/minbpe encode --model cl100k_base 'hello world'  # 15339 1917
 ./bin/minbpe encode --model o200k_base 'hello world'   # 24912 2375
+./bin/minbpe encode --model r50k_base 'hello world'    # 31373 995
+./bin/minbpe decode --model gpt2 31373 995             # hello world
 ./bin/minbpe decode --model o200k_base 24912 2375      # hello world
 ./bin/minbpe count --model o200k_base 'こんにちは世界'  # 2
 ```
@@ -101,10 +103,12 @@ Use the same encoding for both directions because the IDs differ.
 | --- | --- | ---: | ---: | ---: |
 | `cl100k_base` or `gpt4` (default) | `gpt4` | 0–100255 | 100257 | 100276 |
 | `o200k_base` | `o200k_base` | 0–199997 | 199999 | 200018 |
+| `r50k_base` or `gpt2` | `r50k_base` | 0–50255 | 50256 | — |
 
-Only `cl100k_base` registers the three fill-in-the-middle tokens
-`<|fim_prefix|>`, `<|fim_middle|>` and `<|fim_suffix|>`. To recognize
-registered tokens during encoding or counting, use `--allowed-special all`.
+Use `--allowed-special all` to recognize registered tokens when encoding
+or counting. GPT-2 recognizes only `<|endoftext|>` and treats `<|endofprompt|>`
+as ordinary text. Only `cl100k_base` registers the three fill-in-the-middle
+tokens `<|fim_prefix|>`, `<|fim_middle|>` and `<|fim_suffix|>`.
 
 The CLI looks for each model's `.model` and `.byteshuffle` files under the
 install prefix's `share/minbpe/` or the checkout's `models/` directory.
@@ -143,7 +147,7 @@ such as `--model models/o200k_base.model`, keep the matching
   - exposes `allowed_special` modes (`"none"`, `"none_raise"`, `"all"`) during encoding
 
 - **`minbpe/gpt4.{c,h}`**  
-  Implements **`GPT4Tokenizer`** for both pretrained encodings. It wraps
+  Implements **`GPT4Tokenizer`** for all pretrained encodings. It wraps
   `RegexTokenizer`, loads the split pattern, merges and special tokens,
   and applies the model's byte permutation before encoding and its inverse
   when decoding. Training and saving are disabled for this wrapper.
@@ -157,7 +161,7 @@ such as `--model models/o200k_base.model`, keep the matching
   - the Wikipedia BPE example
   - special‑token handling
   - save/load round‑trip invariants
-  - both pretrained encodings and their model files
+  - all pretrained encodings and their model files
 
 ---
 
@@ -221,7 +225,7 @@ build products and the demo's Basic and Regex models under `models/`.
 
 The default prefix is `/usr/local`. Packagers can stage the installation
 with `make install DESTDIR="$PWD/stage" PREFIX=/usr`. The install includes
-the CLI, `lib/libminbpe.a`, public headers under `include/minbpe`, both model
+the CLI, `lib/libminbpe.a`, public headers under `include/minbpe`, all three model
 pairs in `share/minbpe` and documentation in `share/doc/minbpe-c`.
 
 To compile a C example below, save it as `example.c` and link it with the
@@ -252,19 +256,19 @@ See [RELEASING.md](RELEASING.md) for the release procedure.
 
 ### API and error handling
 
-Each encoder call uses its own match data. Multiple threads can encode with the same tokenizer while it is read-only. Give training, loading, registration, direct edits and destruction exclusive access. PCRE2 uses JIT for both built-in patterns when available. To use the interpreter for all patterns, build with `make -B CFLAGS="-Wall -Wextra -O2 -std=c99 -DMINBPE_NO_JIT"`.
+Each encoder call uses its own match data. Multiple threads can encode with the same tokenizer while it is read-only. Give training, loading, registration, direct edits and destruction exclusive access. PCRE2 uses JIT for the built-in patterns when available. To use the interpreter for all patterns, build with `make -B CFLAGS="-Wall -Wextra -O2 -std=c99 -DMINBPE_NO_JIT"`.
 
 Basic and Regex training, special-token registration, model loading and saving return `bool`. A failed training, registration or load leaves the previous tokenizer usable. Successful retraining replaces the old merges and keeps registered specials if their IDs still fit. Empty training input produces a byte-only model, plus any registered specials.
 
-- Training and the original `*_tokenizer_encode` functions take NUL-terminated C strings. Regex and GPT-4 expect valid UTF-8. Custom patterns preserve unmatched spans as separate chunks. PCRE2's `\C` byte escape is disabled to keep matches on character boundaries.
+- Training and the original `*_tokenizer_encode` functions take NUL-terminated C strings. Regex and pretrained tokenizers expect valid UTF-8. Custom patterns preserve unmatched spans as separate chunks. PCRE2's `\C` byte escape is disabled to keep matches on character boundaries.
 - With the original functions, free successful encode and decode results with `free()`. An empty encoding has a non-NULL buffer and length zero. On failure, encoding returns `NULL` and sets the output length to zero. Decoding an unknown ID returns `NULL`.
 - Training accepts vocabulary sizes from 256 through 131,072. The combined size of expanded token bytes defaults to 64 MiB to bound model expansion. You can override `MAX_VOCAB_BYTES` when compiling.
-- Load a [pretrained model pair](#pretrained-encodings) with `gpt4_tokenizer_load` before encoding or decoding. It checks the split pattern, special tokens, merge count (100,000 for `cl100k_base` and 199,742 for `o200k_base`) and a permutation of all 256 bytes. Both decoders accept ordinary and special IDs in the same sequence.
+- Load a [pretrained model pair](#pretrained-encodings) with `gpt4_tokenizer_load` before encoding or decoding. It checks the split pattern, special tokens, merge count (100,000 for `cl100k_base`, 199,742 for `o200k_base` and 50,000 for `r50k_base`) and a permutation of all 256 bytes. Each decoder accepts ordinary and special IDs in the same sequence.
 
 ### Length-aware C API and batch encoding
 
 Use `*_tokenizer_encode_n` for a buffer that contains NUL bytes or has no
-terminator. Basic accepts arbitrary bytes. Regex and GPT-4 accept UTF-8,
+terminator. Basic accepts arbitrary bytes. Regex and pretrained tokenizers accept UTF-8,
 including U+0000. The CLI still rejects NUL bytes in input.
 
 | Operation | Basic example | Result |
@@ -273,7 +277,7 @@ including U+0000. The CLI still rejects NUL bytes in input.
 | Decode IDs | `basic_tokenizer_decode_n(tok, ids, n, &text, &len)` | `len` bytes plus a trailing NUL |
 | Encode independent rows | `basic_tokenizer_encode_batch(tok, rows, count, &batch, &failed)` | One ID array and `count + 1` offsets |
 
-For Regex and GPT-4, change the prefix to `regex_` or `gpt4_` and pass
+For `RegexTokenizer` and `GPT4Tokenizer`, change the prefix to `regex_` or `gpt4_` and pass
 [`allowed_special`](#special-tokens-and-id-ranges) after the input length
 or row count when encoding. For example, use
 `gpt4_tokenizer_encode_n(tok, data, len, "none", &ids, &n)`.
@@ -418,10 +422,12 @@ You can later persist and reload this tokenizer using `tokenizer_save` / `tokeni
 
 ### Comparing pretrained encodings with tiktoken
 
-Both encodings use the existing `GPT4Tokenizer` C API. This example
+All three encodings use the existing `GPT4Tokenizer` C API. This example
 compares `o200k_base` with [tiktoken](https://github.com/openai/tiktoken).
 For `cl100k_base`, use `tiktoken.get_encoding("cl100k_base")` in Python
 and load `models/gpt4.model` and `models/gpt4.byteshuffle` in C.
+For GPT-2, use `tiktoken.get_encoding("r50k_base")` and load
+`models/r50k_base.model` and `models/r50k_base.byteshuffle`.
 
 ```python
 import tiktoken
@@ -472,21 +478,34 @@ For literal special-token spellings, compare C mode `"none"` with Python's
 `enc.encode_ordinary(text)`. To recognize them, use `"all"` in C and
 `enc.encode(text, allowed_special="all")` in Python.
 
-#### Rebuilding the o200k_base files
+#### Rebuilding the pretrained models
 
-The repository includes the model files. To reproduce them from OpenAI's
-published ranks, run these commands from the repository root. The
-[exporter](tools/export_o200k.py) uses only the Python standard library and
-verifies the [upstream SHA-256 digest](THIRD_PARTY_NOTICES.md#tokenizer-data)
-before generating either file.
+The repository includes all six model files. To reproduce them from
+OpenAI's published ranks, run the following from the repository root.
+The [exporter](tools/export_model.py) uses the Python standard library and
+checks the [published SHA-256 digest](THIRD_PARTY_NOTICES.md#tokenizer-data)
+for the requested encoding before writing either file.
 
 ```sh
-out=$(mktemp -d)
-curl -fsSL https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken -o "$out/ranks"
-python3 tools/export_o200k.py "$out/ranks" "$out"
-cmp "$out/o200k_base.model" models/o200k_base.model
-cmp "$out/o200k_base.byteshuffle" models/o200k_base.byteshuffle
+(
+    set -e
+    out=$(mktemp -d)
+    base=https://openaipublic.blob.core.windows.net/encodings
+    for name in cl100k_base o200k_base r50k_base; do
+        curl -fsSL "$base/$name.tiktoken" -o "$out/$name.tiktoken"
+        python3 tools/export_model.py "$name" "$out/$name.tiktoken" "$out"
+    done
+    for stem in gpt4 o200k_base r50k_base; do
+        cmp "$out/$stem.model" "models/$stem.model"
+        cmp "$out/$stem.byteshuffle" "models/$stem.byteshuffle"
+    done
+    echo "All six files matched in $out"
+)
 ```
+
+`make test-tiktoken` automates these comparisons using the reference
+tokenizer's cached ranks. The original two-argument `tools/export_o200k.py`
+command still works.
 
 ---
 
@@ -559,7 +578,7 @@ For a vocabulary size of `vocab_size`:
 - **256 … vocab_size‑1** are used for merge tokens created during training.
 - **Special tokens** must use IDs **≥ vocab_size** and are registered explicitly.
 
-In the example above with `vocab_size = 32768`, the largest merge token ID will be 32767, so 32768 is the first available special ID. IDs can be sparse. Register up to 16 unique names and IDs. Each name must be valid UTF-8, contain 1–63 bytes and fit on one line. Spaces are allowed. Both Regex and GPT-4 support these modes.
+In the example above with `vocab_size = 32768`, the largest merge token ID will be 32767, so 32768 is the first available special ID. IDs can be sparse. Register up to 16 unique names and IDs. Each name must be valid UTF-8, contain 1–63 bytes and fit on one line. Spaces are allowed. Regex and pretrained tokenizers support these modes.
 
 - `"none"` or `NULL` treats special token strings as ordinary text.
 - `"none_raise"` rejects any registered special token. The new functions return `MINBPE_DISALLOWED_SPECIAL` and the original encoders return `NULL`.
@@ -601,7 +620,7 @@ They cover:
 - **Wikipedia BPE example** for both `BasicTokenizer` and `RegexTokenizer`.
 - **Special‑token handling** for GPT‑4 style tokens (`<|endoftext|>`, FIM tokens, etc.).
 - **Save/load invariants** with and without special tokens.
-- Exact reference IDs for both pretrained encodings, mixed special tokens and Unicode whitespace.
+- Exact reference IDs for all pretrained encodings, mixed special tokens and Unicode whitespace.
 - Explicit byte lengths, embedded NULs, batch boundaries and error reporting.
 - Empty inputs, repeated training, overlapping merges, custom regex gaps and failed model loads.
 - CLI pipelines, byte-exact decoding, model selection, invalid arguments and overwrite protection.
@@ -610,10 +629,10 @@ Run `make test` for a normal build or `make sanitize` with GCC or Clang on Linux
 
 #### Check compatibility with tiktoken
 
-`make test` runs offline and includes examples for both encodings covering
+`make test` runs offline and includes examples for each encoding covering
 ordinary text, special tokens and batch boundaries. For a full comparison
 on Linux, run the following commands in a Python environment. The first run
-may download both reference encodings.
+may download all three reference encodings.
 
 ```sh
 python3 -m pip install tiktoken==0.14.0
@@ -628,8 +647,9 @@ checks rejection of every unused ID within each vocabulary.
 | --- | ---: | ---: |
 | `cl100k_base` | 100,261 | 16 |
 | `o200k_base` | 200,000 | 19 |
+| `r50k_base` | 50,257 | 0 |
 
-For each encoding the test runs 5,020 independent rows in both `none` and `all` modes.
+For each encoding the test runs 5,023 independent rows in both `none` and `all` modes.
 It compares every ID and row offset with tiktoken, then checks each decoded
 row against the original bytes. Cases include multilingual text, NULs,
 emoji, long runs and special-token spellings split between adjacent rows.

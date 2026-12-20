@@ -815,6 +815,32 @@ static int test_gpt4_batch(void) {
     return TEST_PASSED;
 }
 
+/* Each fixture has its first registered special after a NUL in the last row. */
+static int check_pretrained_batch(const GPT4Tokenizer *tok, const MinbpeText *rows, size_t count,
+                                  const int *expected, size_t num_ids, const size_t *offsets) {
+    MinbpeBatch batch = {0};
+    size_t failed, len;
+    char *text;
+    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, count, "all", &batch, &failed), MINBPE_OK);
+    ASSERT(failed == SIZE_MAX && batch.count == count && batch.ids && batch.offsets &&
+           !memcmp(batch.offsets, offsets, (count + 1) * sizeof(*offsets)),
+           "Incorrect pretrained offsets");
+    ASSERT_INT_ARRAY_EQUAL(batch.ids, batch.offsets[batch.count], expected, num_ids,
+                           "Incorrect pretrained IDs");
+    for (size_t i = 0; i < batch.count; i++) {
+        ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, batch.ids + offsets[i], offsets[i + 1] - offsets[i],
+                                             &text, &len), MINBPE_OK);
+        ASSERT(text && len == rows[i].len && !memcmp(text, rows[i].data, len) && !text[len],
+               "Pretrained byte round trip failed");
+        free(text);
+    }
+    minbpe_batch_free(&batch);
+    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, count, "none_raise", &batch, &failed),
+                  MINBPE_DISALLOWED_SPECIAL);
+    ASSERT(failed == count - 1 && !batch.ids && !batch.offsets, "Incorrect pretrained special policy");
+    return TEST_PASSED;
+}
+
 static int test_o200k_base(void) {
     GPT4Tokenizer *tok = gpt4_tokenizer_create();
     ASSERT(tok && gpt4_tokenizer_load(tok, "models/o200k_base.model", "models/o200k_base.byteshuffle"),
@@ -832,27 +858,11 @@ static int test_o200k_base(void) {
         27, 91, 103473, 33197, 91, 29, 64, 188, 199999, 28428, 200018
     };
     const size_t offsets[] = {0, 2, 7, 8, 14, 19};
-    MinbpeBatch batch = {0};
-    size_t failed, len;
-    char *text;
-    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), "all", &batch, &failed),
-                  MINBPE_OK);
-    ASSERT(failed == SIZE_MAX && batch.count == ARRAY_SIZE(rows) && batch.ids && batch.offsets &&
-           !memcmp(batch.offsets, offsets, sizeof(offsets)), "Incorrect o200k_base offsets");
-    ASSERT_INT_ARRAY_EQUAL(batch.ids, batch.offsets[batch.count], expected, ARRAY_SIZE(expected),
-                           "Incorrect o200k_base IDs");
-    for (size_t i = 0; i < batch.count; i++) {
-        ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, batch.ids + offsets[i], offsets[i + 1] - offsets[i],
-                                             &text, &len), MINBPE_OK);
-        ASSERT(text && len == rows[i].len && !memcmp(text, rows[i].data, len) && !text[len],
-               "o200k_base byte round trip failed");
-        free(text);
-    }
-    minbpe_batch_free(&batch);
-    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), "none_raise", &batch, &failed),
-                  MINBPE_DISALLOWED_SPECIAL);
-    ASSERT(failed == 4 && !batch.ids && !batch.offsets, "Incorrect o200k_base special policy");
+    ASSERT(check_pretrained_batch(tok, rows, ARRAY_SIZE(rows), expected, ARRAY_SIZE(expected),
+                                  offsets) == TEST_PASSED, "Incorrect o200k_base batch");
 
+    size_t len;
+    char *text;
     const int gaps[] = {199998, 200000, 200017, 200019};
     for (size_t i = 0; i < ARRAY_SIZE(gaps); i++) {
         ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, &gaps[i], 1, &text, &len), MINBPE_UNKNOWN_ID);
@@ -871,6 +881,27 @@ static int test_o200k_base(void) {
     free(ids);
     gpt4_tokenizer_destroy(tok);
     return TEST_PASSED;
+}
+
+static int test_r50k_base(void) {
+    GPT4Tokenizer *tok = gpt4_tokenizer_create();
+    ASSERT(tok && gpt4_tokenizer_load(tok, "models/r50k_base.model", "models/r50k_base.byteshuffle"),
+           "Failed to load r50k_base");
+
+    /* tiktoken 0.14.0 matches 'm only in lowercase, keeps the eight zeros
+     * together and merges the two newlines only at the end of the row. */
+    const char mixed[] = " gazed\0<|endoftext|>";
+    const MinbpeText rows[] = {
+        {"'more'", 6}, {"'MORE'", 6}, {"\n\n00000000\n\n", 12}, {mixed, sizeof(mixed) - 1}
+    };
+    const int expected[] = {
+        1101, 382, 6, 6, 23346, 6, 198, 198, 8269, 628, 50255, 188, 50256
+    };
+    const size_t offsets[] = {0, 3, 6, 10, 13};
+    int result = check_pretrained_batch(tok, rows, ARRAY_SIZE(rows), expected, ARRAY_SIZE(expected),
+                                        offsets);
+    gpt4_tokenizer_destroy(tok);
+    return result;
 }
 
 static int test_span_errors(void) {
@@ -1039,6 +1070,7 @@ test_case test_cases[] = {
     {"test_regex_spans", test_regex_spans},
     {"test_gpt4_batch", test_gpt4_batch},
     {"test_o200k_base", test_o200k_base},
+    {"test_r50k_base", test_r50k_base},
     {"test_span_errors", test_span_errors},
     {"test_invalid_models", test_invalid_models},
     {"test_gpt4_load_failure", test_gpt4_load_failure},

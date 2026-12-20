@@ -41,7 +41,8 @@ static void usage(FILE *out) {
           "Omit input or use --input - to read stdin. Use -- before text starting with '-'.\n"
           "Train writes PREFIX.model and PREFIX.vocab. Defaults are regex, 512, tokenizer.\n"
           "Use --force to replace existing files.\n"
-          "MODEL is cl100k_base (default alias gpt4), o200k_base or a .model file.\n"
+          "MODEL is cl100k_base (default, alias gpt4), o200k_base, r50k_base (alias gpt2)\n"
+          "or a .model file.\n"
           "MINBPE_MODEL_DIR overrides the directory containing the bundled model files.\n"
           "Encode prints decimal IDs. Special tokens are literal by default (none),\n"
           "rejected with none_raise or recognized with all. Count prints the number of IDs.\n"
@@ -312,8 +313,7 @@ static char *model_path(const char *path, size_t n, const char *dir, const char 
     return result;
 }
 
-static char *bundled_model(const char *argv0, ModelKind kind) {
-    const char *name = kind == MODEL_O200K ? "o200k_base.model" : "gpt4.model";
+static char *bundled_model(const char *argv0, const char *name) {
     const char *dir = getenv("MINBPE_MODEL_DIR");
     if (dir && *dir) return model_path(dir, strlen(dir), "/", name);
     const char *exe = argv0;
@@ -346,11 +346,25 @@ static char *bundled_model(const char *argv0, ModelKind kind) {
 }
 
 static bool run_model(const Options *opt, const char *text, const char *argv0) {
+    static const struct {
+        const char *name, *alias, *file;
+        ModelKind kind;
+    } models[] = {
+        {"cl100k_base", "gpt4", "gpt4.model", MODEL_CL100K},
+        {"o200k_base", NULL, "o200k_base.model", MODEL_O200K},
+        {"r50k_base", "gpt2", "r50k_base.model", MODEL_R50K},
+    };
     ModelKind requested = MODEL_CUSTOM;
-    if (!strcmp(opt->model, "gpt4") || !strcmp(opt->model, "cl100k_base")) requested = MODEL_CL100K;
-    else if (!strcmp(opt->model, "o200k_base")) requested = MODEL_O200K;
+    char *path = NULL;
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); i++) {
+        if (!strcmp(opt->model, models[i].name) ||
+            (models[i].alias && !strcmp(opt->model, models[i].alias))) {
+            requested = models[i].kind;
+            path = bundled_model(argv0, models[i].file);
+            break;
+        }
+    }
     bool bundled = requested != MODEL_CUSTOM;
-    char *path = bundled ? bundled_model(argv0, requested) : NULL;
     const char *model = bundled ? path : opt->model;
     /* Load directly so only the model's own split pattern is compiled. */
     RegexTokenizer tok = {0};
