@@ -41,25 +41,44 @@ static bool read_shuffle(FILE *file, int shuffle[256], int inverse[256]) {
     return ch == EOF && !ferror(file);
 }
 
-bool cl100k_specials_present(Tokenizer *base) {
-    static const SpecialToken expected[] = {
-        {"<|endoftext|>", 100257}, {"<|fim_prefix|>", 100258},
-        {"<|fim_middle|>", 100259}, {"<|fim_suffix|>", 100260},
-        {"<|endofprompt|>", 100276}
-    };
-    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
-        const VocabEntry *entry = vocab_find_by_idx(base, expected[i].idx);
-        if (!entry || entry->length != strlen(expected[i].token) ||
-            memcmp(entry->bytes, expected[i].token, entry->length)) return false;
+static bool has_specials(const Tokenizer *base, const SpecialToken *expected, size_t count) {
+    if (base->num_special_tokens < count) return false;
+    for (size_t i = 0; i < count; i++) {
+        size_t j = 0;
+        while (j < base->num_special_tokens && base->special_tokens[j].idx != expected[i].idx) j++;
+        if (j == base->num_special_tokens ||
+            strcmp(base->special_tokens[j].token, expected[i].token)) return false;
     }
     return true;
 }
 
-/* The v1 format has no merge count. Validate cl100k_base before using
- * the byte permutation, including when the CLI detects it by its specials. */
-bool cl100k_load_shuffle(Tokenizer *base, const char *path, int shuffle[256], int inverse[256]) {
-    if (base->num_merges != 100000 || !base->pattern[0] || !cl100k_specials_present(base))
-        return false;
+/* The v1 header has no encoding name or merge count. Recognize the reserved
+ * IDs even in a truncated model so the CLI never treats it as raw byte BPE. */
+ModelKind pretrained_kind(const Tokenizer *base) {
+    static const SpecialToken cl100k[] = {
+        {"<|endoftext|>", 100257}, {"<|fim_prefix|>", 100258},
+        {"<|fim_middle|>", 100259}, {"<|fim_suffix|>", 100260},
+        {"<|endofprompt|>", 100276}
+    };
+    static const SpecialToken o200k[] = {
+        {"<|endoftext|>", 199999}, {"<|endofprompt|>", 200018}
+    };
+    if (has_specials(base, cl100k, sizeof(cl100k) / sizeof(*cl100k)))
+        return base->num_merges == 100000 && base->pattern[0] ? MODEL_CL100K : MODEL_INVALID;
+    /* A custom model may reuse both o200k special IDs. Check its pattern
+     * too. Only o200k_base currently exceeds the training limit. */
+    size_t count = sizeof(o200k) / sizeof(*o200k);
+    bool specials = has_specials(base, o200k, count);
+    bool pattern = !strcmp(base->pattern, O200K_SPLIT_PATTERN);
+    if (base->num_merges > MAX_MERGES || (pattern && specials)) {
+        if (!pattern || !specials || base->num_special_tokens != count ||
+            base->num_merges != 199742) return MODEL_INVALID;
+        return MODEL_O200K;
+    }
+    return MODEL_CUSTOM;
+}
+
+bool pretrained_read_shuffle(const char *path, int shuffle[256], int inverse[256]) {
     FILE *file = fopen(path, "rb");
     if (!file) return false;
     bool ok = read_shuffle(file, shuffle, inverse);
@@ -71,7 +90,9 @@ bool gpt4_tokenizer_load(GPT4Tokenizer *tok, const char *model_file, const char 
     Tokenizer next = {0};
     if (!tokenizer_load(&next, model_file)) return false;
     int shuffle[256], inverse[256];
-    if (!cl100k_load_shuffle(&next, shuffle_file, shuffle, inverse)) {
+    ModelKind kind = pretrained_kind(&next);
+    if (kind == MODEL_CUSTOM || kind == MODEL_INVALID ||
+        !pretrained_read_shuffle(shuffle_file, shuffle, inverse)) {
         tokenizer_clear(&next);
         return false;
     }

@@ -15,14 +15,14 @@ ${MAKE:-make} -C "$name" all test
 ${MAKE:-make} -C "$name" install DESTDIR="$PWD/stage" PREFIX=/usr
 prefix=$PWD/stage/usr
 docs=$prefix/share/doc/minbpe-c
-for doc in LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md; do
+for doc in LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md ROADMAP.md; do
     cmp "$name/$doc" "$docs/$doc"
 done
 grep -Fxq "## $version" "$docs/CHANGELOG.md" || {
     echo "Missing changelog entry for $version" >&2
     exit 1
 }
-for asset in gpt4.model gpt4.byteshuffle; do
+for asset in gpt4.model gpt4.byteshuffle o200k_base.model o200k_base.byteshuffle; do
     cmp "$name/models/$asset" "$prefix/share/minbpe/$asset"
 done
 
@@ -49,6 +49,10 @@ cmp expected actual
 "$cli" encode --lines --allowed-special all <records >ids
 "$cli" decode --lines <ids >decoded
 cmp records decoded
+
+printf '24912 2375\n' >expected
+"$cli" encode --model o200k_base 'hello world' >actual
+cmp expected actual
 
 cat >consumer.c <<'EOF'
 #include <minbpe/basic.h>

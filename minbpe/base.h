@@ -15,8 +15,9 @@
 /* Maximum buffer sizes */
 #define MAX_PATTERN_LENGTH 256
 #define MAX_SPECIAL_TOKENS 16
-#define MAX_MERGES 130816
-#define MAX_VOCAB_SIZE (256 + MAX_MERGES + MAX_SPECIAL_TOKENS)
+#define MAX_MERGES 130816 /* Training limit and initial merge allocation. */
+#define MAX_MODEL_MERGES (199998 - 256) /* Includes o200k_base when loading. */
+#define MAX_VOCAB_SIZE (256 + MAX_MODEL_MERGES + MAX_SPECIAL_TOKENS)
 /* A small model can specify exponentially long tokens via repeated doubling. */
 #ifndef MAX_VOCAB_BYTES
 #define MAX_VOCAB_BYTES (64u * 1024u * 1024u)

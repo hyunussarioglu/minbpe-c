@@ -9,8 +9,10 @@ bool regex_prepare_pattern(Tokenizer *tok);
 bool regex_special_valid(const char *name);
 void regex_free_pattern(struct MinbpePattern *pattern);
 bool tokenizer_save_new(Tokenizer *tok, const char *file_prefix);
-bool cl100k_specials_present(Tokenizer *base);
-bool cl100k_load_shuffle(Tokenizer *base, const char *path, int shuffle[256], int inverse[256]);
+typedef enum { MODEL_CUSTOM, MODEL_CL100K, MODEL_O200K, MODEL_INVALID } ModelKind;
+extern const char O200K_SPLIT_PATTERN[];
+ModelKind pretrained_kind(const Tokenizer *base);
+bool pretrained_read_shuffle(const char *path, int shuffle[256], int inverse[256]);
 void tokenizer_swap(Tokenizer *a, Tokenizer *b);
 bool tokenizer_train_chunks(Tokenizer *tok, const char *text, const size_t *ends,
                             size_t num_chunks, size_t vocab_size, bool verbose);

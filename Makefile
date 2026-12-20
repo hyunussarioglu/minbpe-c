@@ -47,8 +47,9 @@ TEST_SRC = tests/test_tokenizer.c
 SANITIZERS = -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
 
 PUBLIC_HEADERS = $(filter-out minbpe/internal.h,$(HEADERS))
-MODEL_FILES = models/gpt4.model models/gpt4.byteshuffle
-DOCS = README.md ALGORITHM.md CHANGELOG.md RELEASING.md LICENSE THIRD_PARTY_NOTICES.md
+MODEL_FILES = models/gpt4.model models/gpt4.byteshuffle \
+              models/o200k_base.model models/o200k_base.byteshuffle
+DOCS = README.md ROADMAP.md ALGORITHM.md CHANGELOG.md RELEASING.md LICENSE THIRD_PARTY_NOTICES.md
 
 all: bin/minbpe train
 

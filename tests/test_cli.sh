@@ -88,6 +88,42 @@ printf 'minbpe v1\n\n1\n<x> 300\n' >special.model
 expect_line '300' encode --model special.model --allowed-special all '<x>'
 reject encode --model special.model --allowed-special none_raise '<x>'
 
+# Check aliases, path-based detection and model-specific special tokens.
+expect_line '15339 1917' encode --model cl100k_base 'hello world'
+expect_line '24912 2375' encode --model o200k_base 'hello world'
+expect_line '27 91 419 1440 919 91 29' encode --model o200k_base '<|endoftext|>'
+expect_line '6' count --model o200k_base --allowed-special none_raise '<|fim_prefix|>'
+reject encode --model o200k_base --allowed-special none_raise '<|endofprompt|>'
+reject decode --model o200k_base 199998
+printf 'こんにちは世界\n\nhello<|endoftext|>世界\n' >records
+printf '95839 28428\n\n24912 199999 28428\n' >expected
+"$cli" encode --model o200k_base --allowed-special all --lines <records >batch.ids
+cmp expected batch.ids
+"$cli" decode --model o200k_base --lines <batch.ids >decoded
+cmp records decoded
+printf '2\n0\n3\n' >expected
+"$cli" count --model o200k_base --allowed-special all --lines <records >actual
+cmp expected actual
+
+cp "$root/models/o200k_base.model" other.model
+reject encode --model other.model hello
+cp "$root/models/o200k_base.byteshuffle" other.byteshuffle
+expect_line '24912' encode --model other.model hello
+sed '$d' "$root/models/o200k_base.model" >other.model
+reject encode --model other.model hello
+sed '5s/200018/200017/' "$root/models/o200k_base.model" >other.model
+reject encode --model other.model hello
+cp "$root/models/o200k_base.model" other.model
+printf '0 0\n' >>other.model
+reject encode --model other.model hello
+# Custom tokenizers can use the same sparse special IDs with a different pattern.
+printf 'minbpe v1\n.\n2\n<|endoftext|> 199999\n<|endofprompt|> 200018\n' >custom.model
+expect_line '97 199999' encode --model custom.model --allowed-special all 'a<|endoftext|>'
+# A directory override cannot silently substitute one encoding for the other.
+cp "$root/models/gpt4.model" o200k_base.model
+cp "$root/models/gpt4.byteshuffle" o200k_base.byteshuffle
+MINBPE_MODEL_DIR="$PWD" reject encode --model o200k_base hello
+
 # Exact byte comparisons also catch extra newlines and truncated NULs.
 printf '\000A\000' >expected
 "$cli" decode --model basic.model 0 65 0 >decoded

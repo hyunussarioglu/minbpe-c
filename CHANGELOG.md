@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Use `--model o200k_base` for offline encoding, counting and decoding,
+  including `--lines`. The default remains `cl100k_base`, selectable by
+  either `--model cl100k_base` or `--model gpt4`.
+- Load the new model pair through `gpt4_tokenizer_load` for single inputs
+  and batches. The public struct layout, training limit and `minbpe v1`
+  file format are unchanged.
+- Install both pretrained model pairs and the [roadmap](ROADMAP.md).
+  Verify both vocabularies and batch results with `make test-tiktoken`.
+
 ## 1.1.0
 
 This release adds token counting and batch processing to the CLI, speeds up

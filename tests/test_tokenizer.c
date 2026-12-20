@@ -815,6 +815,64 @@ static int test_gpt4_batch(void) {
     return TEST_PASSED;
 }
 
+static int test_o200k_base(void) {
+    GPT4Tokenizer *tok = gpt4_tokenizer_create();
+    ASSERT(tok && gpt4_tokenizer_load(tok, "models/o200k_base.model", "models/o200k_base.byteshuffle"),
+           "Failed to load o200k_base");
+
+    /* tiktoken 0.14.0: contractions, combining marks, the highest ordinary
+     * rank, a cl100k-only special treated literally, then both o200k specials. */
+    const char hindi[] = "नमस्ते दुनिया", mixed[] = "a\0<|endoftext|>世界<|endofprompt|>";
+    const MinbpeText rows[] = {
+        {"I'm DON'T", 9}, {hindi, sizeof(hindi) - 1}, {" cocos", 6},
+        {"<|fim_prefix|>", 14}, {mixed, sizeof(mixed) - 1}
+    };
+    const int expected[] = {
+        15390, 153384, 998, 1637, 14681, 628, 64593, 199997,
+        27, 91, 103473, 33197, 91, 29, 64, 188, 199999, 28428, 200018
+    };
+    const size_t offsets[] = {0, 2, 7, 8, 14, 19};
+    MinbpeBatch batch = {0};
+    size_t failed, len;
+    char *text;
+    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), "all", &batch, &failed),
+                  MINBPE_OK);
+    ASSERT(failed == SIZE_MAX && batch.count == ARRAY_SIZE(rows) && batch.ids && batch.offsets &&
+           !memcmp(batch.offsets, offsets, sizeof(offsets)), "Incorrect o200k_base offsets");
+    ASSERT_INT_ARRAY_EQUAL(batch.ids, batch.offsets[batch.count], expected, ARRAY_SIZE(expected),
+                           "Incorrect o200k_base IDs");
+    for (size_t i = 0; i < batch.count; i++) {
+        ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, batch.ids + offsets[i], offsets[i + 1] - offsets[i],
+                                             &text, &len), MINBPE_OK);
+        ASSERT(text && len == rows[i].len && !memcmp(text, rows[i].data, len) && !text[len],
+               "o200k_base byte round trip failed");
+        free(text);
+    }
+    minbpe_batch_free(&batch);
+    ASSERT_STATUS(gpt4_tokenizer_encode_batch(tok, rows, ARRAY_SIZE(rows), "none_raise", &batch, &failed),
+                  MINBPE_DISALLOWED_SPECIAL);
+    ASSERT(failed == 4 && !batch.ids && !batch.offsets, "Incorrect o200k_base special policy");
+
+    const int gaps[] = {199998, 200000, 200017, 200019};
+    for (size_t i = 0; i < ARRAY_SIZE(gaps); i++) {
+        ASSERT_STATUS(gpt4_tokenizer_decode_n(tok, &gaps[i], 1, &text, &len), MINBPE_UNKNOWN_ID);
+        ASSERT(!text && !len, "Unused o200k_base ID returned text");
+    }
+
+    ASSERT(!gpt4_tokenizer_load(tok, "models/gpt4.model", "test_tokenizer_tmp_missing.byteshuffle"),
+           "Accepted missing shuffle on reload");
+    int *ids = gpt4_tokenizer_encode(tok, "hello<|endoftext|>", "all", &len);
+    ASSERT(ids && len == 2 && ids[0] == 24912 && ids[1] == 199999, "Failed reload changed o200k_base");
+    free(ids);
+    ASSERT(gpt4_tokenizer_load(tok, "models/gpt4.model", "models/gpt4.byteshuffle"),
+           "Could not switch back to cl100k_base");
+    ids = gpt4_tokenizer_encode(tok, "hello<|endoftext|>", "all", &len);
+    ASSERT(ids && len == 2 && ids[0] == 15339 && ids[1] == 100257, "Stale IDs after switching models");
+    free(ids);
+    gpt4_tokenizer_destroy(tok);
+    return TEST_PASSED;
+}
+
 static int test_span_errors(void) {
     BasicTokenizer *tok = basic_tokenizer_create();
     ASSERT(tok, "Creation failed");
@@ -980,6 +1038,7 @@ test_case test_cases[] = {
     {"test_basic_spans", test_basic_spans},
     {"test_regex_spans", test_regex_spans},
     {"test_gpt4_batch", test_gpt4_batch},
+    {"test_o200k_base", test_o200k_base},
     {"test_span_errors", test_span_errors},
     {"test_invalid_models", test_invalid_models},
     {"test_gpt4_load_failure", test_gpt4_load_failure},
