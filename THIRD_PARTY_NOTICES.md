@@ -37,22 +37,17 @@ SOFTWARE.
 
 ## Tokenizer data
 
-`models/gpt4.model` and `models/gpt4.byteshuffle` represent OpenAI's
-[cl100k_base token ranks](https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken)
-as merge pairs and a byte permutation. The model also includes a split pattern
-and five special tokens. See the [tiktoken encoding definition](https://github.com/openai/tiktoken/blob/main/tiktoken_ext/openai_public.py#L75-L92).
+The [exporter](tools/export_model.py) converts OpenAI's token ranks to
+merge pairs (`.model`) and byte permutations (`.byteshuffle`) under
+`models/`. The split rules, special tokens and SHA-256 digests come from
+[OpenAI's tiktoken 0.14.0 encoding definitions](https://github.com/openai/tiktoken/blob/0.14.0/tiktoken_ext/openai_public.py).
+The exporter verifies the digest of each original rank file before conversion.
 
-The SHA-256 digest of the original `cl100k_base.tiktoken` file is
-`223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7`.
-
-`models/o200k_base.model` and `models/o200k_base.byteshuffle` represent
-OpenAI's [o200k_base token ranks](https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken)
-in the same format. The split rules and two special tokens come from the
-[tiktoken encoding definition](https://github.com/openai/tiktoken/blob/0.14.0/tiktoken_ext/openai_public.py#L95-L120).
-The [exporter](tools/export_o200k.py) verifies the SHA-256 digest of
-`o200k_base.tiktoken` before conversion.
-
-`446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d`
+| Original rank file | File stem | SHA-256 |
+| --- | --- | --- |
+| [cl100k_base.tiktoken](https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken) | `gpt4` | `223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7` |
+| [o200k_base.tiktoken](https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken) | `o200k_base` | `446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d` |
+| [r50k_base.tiktoken](https://openaipublic.blob.core.windows.net/encodings/r50k_base.tiktoken) | `r50k_base` | `306cd27f03c1a714eca7108e03d66b7dc042abe8c258b44c199a7ed9838dd930` |
 
 ## Wikipedia text
 
