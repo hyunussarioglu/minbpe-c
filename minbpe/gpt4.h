@@ -57,5 +57,14 @@ char* gpt4_tokenizer_decode(GPT4Tokenizer *tok,
                             const int *ids,
                             size_t ids_len);
 
+/* See base.h for result ownership and errors. Encode valid UTF-8 using
+ * allowed_special "none" (also NULL), "none_raise" or "all". */
+MinbpeStatus gpt4_tokenizer_encode_n(const GPT4Tokenizer *tok, const char *text, size_t len,
+    const char *allowed_special, int **out_ids, size_t *out_len);
+MinbpeStatus gpt4_tokenizer_decode_n(const GPT4Tokenizer *tok, const int *ids, size_t count,
+    char **out_text, size_t *out_len);
+MinbpeStatus gpt4_tokenizer_encode_batch(const GPT4Tokenizer *tok, const MinbpeText *inputs,
+    size_t count, const char *allowed_special, MinbpeBatch *out, size_t *failed_index);
+
 #endif /* MINBPE_GPT4_H */
 

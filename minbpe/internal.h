@@ -6,6 +6,7 @@
 
 /* Helpers shared by training, loading and the concrete tokenizers. */
 bool regex_prepare_pattern(Tokenizer *tok);
+bool regex_special_valid(const char *name);
 void regex_free_pattern(struct MinbpePattern *pattern);
 bool tokenizer_save_new(Tokenizer *tok, const char *file_prefix);
 bool cl100k_specials_present(Tokenizer *base);
@@ -40,10 +41,28 @@ static inline size_t pair_slot(const MergeEntry *merges, const int *index, size_
 /* A chunk of n bytes needs at most n output IDs. Shuffle tables are optional. */
 size_t encode_chunk(const Tokenizer *tok, const uint8_t *bytes, size_t n,
                     const int *shuffle, int *ids);
-int *allocate_ids(size_t len);
-char *decode_ids(Tokenizer *tok, const int *ids, size_t n, const int *inverse,
-                 size_t *out_len);
-int *regex_encode(RegexTokenizer *tok, const char *text, const char *allowed_special,
-                  const int *shuffle, size_t *out_len);
+
+/* Only Basic bypasses regex splitting. Only GPT-4 supplies a shuffle. */
+typedef enum {
+    ENCODE_BYTES, ENCODE_ORDINARY, ENCODE_SPECIAL, ENCODE_REJECT_SPECIAL, ENCODE_INVALID
+} EncodeMode;
+
+EncodeMode regex_encode_mode(const char *allowed_special);
+
+typedef struct {
+    const Tokenizer *base;
+    const int *shuffle;
+    EncodeMode mode;
+} EncodeSpec;
+
+int *minbpe_encode_string(EncodeSpec spec, const char *text, size_t *out_len);
+MinbpeStatus minbpe_encode_text(EncodeSpec spec, const char *text, size_t len,
+                                int **out_ids, size_t *out_len);
+MinbpeStatus minbpe_encode_batch(EncodeSpec spec, const MinbpeText *inputs, size_t count,
+                                 MinbpeBatch *out, size_t *failed_index);
+MinbpeStatus regex_encode_into(EncodeSpec spec, const MinbpeText *inputs,
+                               MinbpeBatch *batch, size_t *failed_index);
+MinbpeStatus decode_ids(const Tokenizer *tok, const int *ids, size_t n, const int *inverse,
+                        char **out_text, size_t *out_len);
 
 #endif

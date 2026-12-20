@@ -110,6 +110,10 @@ cat "$root/tests/taylorswift.txt" | "$cli" encode >large.ids
 "$cli" decode <large.ids >decoded
 cmp "$root/tests/taylorswift.txt" decoded
 reject encode --allowed-special none_raise '<|endoftext|>'
+grep -Fq 'disallowed special token' errors
+printf '\377' >bad-utf8
+reject encode --input bad-utf8
+grep -Fq 'invalid UTF-8' errors
 reject encode --allowed-special invalid hello
 reject encode --model missing.model hello
 printf 'zero\000byte' >binary
@@ -125,6 +129,7 @@ reject decode 42x
 reject decode -- -1
 reject decode 999999999999999999999
 reject decode --model basic.model 259
+grep -Fq 'unknown token ID' errors
 reject train --type invalid --input corpus --output bad
 reject train --vocab-size 255 --input corpus --output bad
 reject train --vocab-size 259x --input corpus --output bad

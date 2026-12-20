@@ -36,13 +36,31 @@ cmp expected decoded
 cat >consumer.c <<'EOF'
 #include <minbpe/basic.h>
 #include <minbpe/version.h>
+#include <stdlib.h>
 #include <string.h>
 
 int main(int argc, char **argv) {
     if (argc != 2 || strcmp(argv[1], MINBPE_VERSION)) return 1;
     BasicTokenizer *tok = basic_tokenizer_create();
     if (!tok) return 1;
-    bool ok = basic_tokenizer_train(tok, "aa", 257, false);
+    const char text[] = "aa\0b";
+    const MinbpeText inputs[] = {{text, sizeof(text) - 1}, {"aa", 2}};
+    MinbpeBatch batch = {0};
+    int *ids = NULL;
+    char *decoded = NULL;
+    size_t n, len;
+    bool ok = basic_tokenizer_train(tok, "aa", 257, false) &&
+              basic_tokenizer_encode_n(tok, text, sizeof(text) - 1, &ids, &n) == MINBPE_OK &&
+              n == 3 && ids[0] == 256 && ids[1] == 0 && ids[2] == 'b' &&
+              basic_tokenizer_decode_n(tok, ids, n, &decoded, &len) == MINBPE_OK &&
+              len == sizeof(text) - 1 && !memcmp(decoded, text, len) &&
+              basic_tokenizer_encode_batch(tok, inputs, 2, &batch, NULL) == MINBPE_OK &&
+              batch.count == 2 && batch.offsets[0] == 0 && batch.offsets[1] == n &&
+              batch.offsets[2] == n + 1 && batch.ids[n] == 256 &&
+              !memcmp(batch.ids, ids, n * sizeof(*ids));
+    minbpe_batch_free(&batch);
+    free(decoded);
+    free(ids);
     basic_tokenizer_destroy(tok);
     return !ok;
 }
