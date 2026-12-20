@@ -1,19 +1,39 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
+
+This release adds token counting and batch processing to the CLI, speeds up
+repeated encoding and lets C callers work with explicit byte lengths.
+
+### Upgrading from 1.0.0
+
+- **Recompile and relink C applications.** The public `Tokenizer` struct now
+  owns a compiled PCRE2 pattern. Its size and the layout of structs that
+  embed it have changed. Update any bindings that mirror these structs.
+  Existing public function signatures are unchanged.
+- Build with PCRE2 10.30 or later for `PCRE2_LITERAL` support.
+- The `minbpe v1` model format and bundled `cl100k_base` files are unchanged.
+  Registration and loading now reject special-token names with invalid UTF-8.
+
+### Command line and C API
 
 - Add a `count` command that uses the same model and special-token policy as
   `encode`.
 - Process independent lines with `encode --lines`, `decode --lines` and
   `count --lines`, loading the model once per invocation.
-- Reuse compiled PCRE2 patterns for encoding and training. The built-in
-  pattern uses JIT when available. Rebuild C applications against the new
-  headers because `Tokenizer` now owns a compiled pattern pointer.
 - Add `*_tokenizer_encode_n`, `*_tokenizer_decode_n` and `*_tokenizer_encode_batch`
   for Basic, Regex and GPT-4. The new calls preserve embedded NUL bytes and
-  return a `MinbpeStatus`. Batch errors can identify the failing row.
-- Report specific encoding and decoding errors in the CLI. Reject malformed
-  UTF-8 in special-token names during registration and model loading.
+  return a `MinbpeStatus`. Use `minbpe_status_string` for diagnostics and
+  `minbpe_batch_free` to release batch results.
+- Report specific encoding and decoding errors in the CLI. For record
+  errors, the CLI reports a line number and the C API can return a zero-based
+  row index.
+
+### Performance and verification
+
+- Reuse compiled PCRE2 patterns for encoding and training. The built-in
+  pattern uses JIT when available. See the [benchmarks](README.md#benchmarks)
+  for short prompts, CLI throughput and native batch timings.
 - Check the complete `cl100k_base` vocabulary and batch results against
   tiktoken with `make test-tiktoken`. The standard tests stay offline.
 - Compare native scalar and batch encoding with `make benchmark-batch`.

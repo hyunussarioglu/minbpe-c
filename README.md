@@ -5,18 +5,20 @@ based on [Andrej Karpathy's minbpe](https://github.com/karpathy/minbpe).
 Train a tokenizer on your own text or use the bundled `cl100k_base` model
 offline.
 
-[How BPE works](ALGORITHM.md) · [C API](#length-aware-c-api-and-batch-encoding) ·
+[Installation](#building-and-installing) · [How BPE works](ALGORITHM.md) ·
+[C API](#length-aware-c-api-and-batch-encoding) ·
 [Benchmarks against tiktoken](#benchmarks) ·
 [Changelog](CHANGELOG.md) · [Release checklist](RELEASING.md)
 
 ## Quick start
 
 Install a C99 compiler, Make and the [PCRE2 development package](#dependencies).
-From the repository root, build the CLI and try the bundled model.
+From the source directory, build the CLI and try the bundled model.
 
 ```sh
 make
-./bin/minbpe --version                 # minbpe 1.0.0
+./bin/minbpe --version                 # minbpe 1.1.0
+./bin/minbpe count 'hello world'        # 2
 ./bin/minbpe encode 'hello world'       # 15339 1917
 ./bin/minbpe decode 15339 1917          # hello world
 ```
@@ -142,9 +144,10 @@ the five standard `cl100k_base` special tokens and loads the matching
 ### Dependencies
 
 - **C compiler**: GCC or Clang with C99 support and GNU Make.
-- **PCRE2**: `libpcre2-8` with `PCRE2_LITERAL` support for the regex‑based tokenizer.
+- **PCRE2** 10.30 or later provides `PCRE2_LITERAL` in `libpcre2-8`.
 
-On Ubuntu / Debian:
+On Debian or Ubuntu, including Ubuntu on WSL, install the build dependencies
+in the Linux shell.
 
 ```bash
 sudo apt-get install build-essential pkg-config libpcre2-dev
@@ -168,20 +171,33 @@ The `Makefile` will try to discover PCRE2 flags via `pkg-config` on POSIX system
 
 ### Building and installing
 
+If you already have a Git checkout, start in its root directory and skip
+the extraction step. On Linux or WSL, you can also download the
+`minbpe-c-1.1.0.tar.gz` and `minbpe-c-1.1.0.tar.gz.sha256` assets from
+[GitHub Releases](https://github.com/hyunussarioglu/minbpe-c/releases).
+Save both files in the same directory. The checksum covers the uploaded
+archive. GitHub generates a separate download labeled “Source code”.
+
 ```sh
-make           # build bin/minbpe, libminbpe.a and the train demo
-make test      # run the C and CLI suites
-make sanitize  # run both suites with ASan, UBSan and leak detection on Linux
-make clean     # remove build products and the demo's basic and regex models
+sha256sum -c minbpe-c-1.1.0.tar.gz.sha256 &&
+    tar -xzf minbpe-c-1.1.0.tar.gz &&
+    cd minbpe-c-1.1.0
 ```
 
-To install under a user prefix on Linux or macOS, run the following after
-building.
+Build and test from the source directory. On Linux or macOS, install under
+your user prefix and verify the installed CLI.
 
 ```sh
+make
+make test
 make install PREFIX="$HOME/.local"
-"$HOME/.local/bin/minbpe" encode 'hello world'
+"$HOME/.local/bin/minbpe" --version                # minbpe 1.1.0
+"$HOME/.local/bin/minbpe" encode 'hello world'     # 15339 1917
 ```
+
+To run `minbpe` by name in the current shell, use
+`export PATH="$HOME/.local/bin:$PATH"`. If you run `make clean`, it removes
+build products and the demo's Basic and Regex models under `models/`.
 
 The default prefix is `/usr/local`. Packagers can stage the installation
 with `make install DESTDIR="$PWD/stage" PREFIX=/usr`. The install includes
@@ -200,9 +216,21 @@ Run `make distcheck` in a clean Git checkout on Linux to build and test the
 versioned source archive, its SHA-256 checksum and a staged installation.
 See [RELEASING.md](RELEASING.md) for the release procedure.
 
-### API and error handling
+### Upgrading from v1.0.0
 
-Rebuild C applications against the updated headers. `Tokenizer` now contains a pointer to its compiled PCRE2 pattern, which changes the layout of the public structs. The `minbpe v1` file format and existing public function signatures are unchanged.
+- **CLI users** can build v1.1.0 in a fresh directory and install it with the
+  same `PREFIX` as before. Check `minbpe --version` after installing.
+- **C applications** need a full rebuild and relink against the v1.1.0
+  headers and `libminbpe.a`. Existing public function signatures are unchanged,
+  but `Tokenizer` now owns a compiled PCRE2 pattern. This changes the binary
+  layout of every tokenizer type. Update bindings that mirror these structs
+  and avoid mixing object files built with different header versions.
+- **Saved models** still use the `minbpe v1` format. The bundled GPT-4
+  files are unchanged. You can reuse existing models without retraining.
+  If a custom special-token name contains invalid UTF-8, correct the name
+  before loading the model. The same rule applies when registering a token.
+
+### API and error handling
 
 Each encoder call uses its own match data. Multiple threads can encode with the same tokenizer while it is read-only. Give training, loading, registration, direct edits and destruction exclusive access. PCRE2 uses JIT for the built-in pattern when available. To use the interpreter for all patterns, build with `make -B CFLAGS="-Wall -Wextra -O2 -std=c99 -DMINBPE_NO_JIT"`.
 

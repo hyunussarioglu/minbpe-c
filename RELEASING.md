@@ -2,19 +2,24 @@
 
 ## Prepare the release PR
 
-1. Set `MINBPE_VERSION` in [minbpe/version.h](minbpe/version.h) and update
-   [CHANGELOG.md](CHANGELOG.md). The tag adds a leading `v` to the version.
-   The model format has its own version and changes independently.
-2. Review [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), including
-   redistribution terms for the bundled model data and attribution for the test text.
-3. Check that both GCC and Clang pass on the PR and that the version is
-   unused on the remote.
+1. Set `MINBPE_VERSION` in [minbpe/version.h](minbpe/version.h). The build
+   uses it for the CLI, installed headers and archive name. The Git tag adds
+   a leading `v`. Keep the serialized model version independent.
+2. Move the unreleased changes into a versioned [changelog entry](CHANGELOG.md).
+   Update the [installation instructions](README.md#building-and-installing),
+   CLI examples, upgrade notes and version references in this checklist.
+3. Review [third-party notices](THIRD_PARTY_NOTICES.md), including the
+   bundled model data and attribution for the test text.
+4. Run `make distcheck` from a clean commit. Check that the GCC, Clang and
+   tiktoken jobs pass on the PR. Verify the tag is unused on the remote.
 
 ## Verify the merged commit
 
-Use a clean Linux checkout of the reviewed commit on `main` with Git, GNU Make,
-a C99 compiler, PCRE2 development files, `tar` and `sha256sum`. Confirm the
-commit and release version before tagging.
+Use a fresh Linux checkout of the reviewed commit on `main` with Git, GNU Make,
+a C99 compiler, PCRE2 10.30 or newer, `tar` and `sha256sum`. Confirm that
+`git status` is clean, the commit is the intended merge and the CLI reports
+`minbpe 1.1.0`. Build the release assets from this commit. The PR archive
+was built from a different commit.
 
 ```sh
 git status --short
@@ -27,24 +32,29 @@ make distcheck
 
 `make dist` builds a source archive from `HEAD` and writes its SHA-256 checksum.
 It requires a clean tracked tree and skips untracked files. `make distcheck`
-also checks the digest, extracts the archive into a temporary directory,
-builds and tests it without Git, stages an install and runs both the CLI and
-a small C application against the installed files. The checks run offline.
+also verifies the checksum, builds and tests the extracted source without
+Git and stages an install. It checks the installed release notes, license,
+notices and model files, runs the CLI in single-input and line modes and
+links a C application against the installed headers and library.
+
+These checks run offline. To repeat the separate reference check on the
+merged commit, follow the [tiktoken instructions](README.md#check-compatibility-with-tiktoken).
+The first run may download the reference encoding.
 
 ## Tag and publish
 
-For version 1.0.0, check that `git ls-remote --tags origin refs/tags/v1.0.0`
-returns no matches. Only after verifying the merged commit, create and push
-an annotated tag from the same checkout.
+Before tagging, run `git ls-remote --tags origin refs/tags/v1.1.0`.
+It must succeed with no matching ref. Create and push the annotated tag
+from the same verified checkout.
 
 ```sh
-git tag -a v1.0.0 -m "minbpe-c 1.0.0"
-git push origin refs/tags/v1.0.0
+git tag -a v1.1.0 -m "minbpe-c 1.1.0"
+git push origin refs/tags/v1.1.0
 ```
 
-Draft a GitHub release for that tag using the changelog entry. Attach
-`dist/minbpe-c-1.0.0.tar.gz` and `dist/minbpe-c-1.0.0.tar.gz.sha256` from the
-verified build. Download both into one directory and run
-`sha256sum -c minbpe-c-1.0.0.tar.gz.sha256` there before publishing. This
-checksum covers the uploaded archive. GitHub also generates its own source
-downloads.
+Draft a GitHub release for `v1.1.0` using the changelog entry. Include the
+C rebuild requirement and attach `dist/minbpe-c-1.1.0.tar.gz` and
+`dist/minbpe-c-1.1.0.tar.gz.sha256` from the merged commit. Download both
+assets into one directory and run `sha256sum -c minbpe-c-1.1.0.tar.gz.sha256`
+there before publishing. This checksum covers the uploaded archive.
+GitHub also generates its own source downloads.

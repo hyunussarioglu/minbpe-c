@@ -5,7 +5,7 @@ The [project license](LICENSE) covers the original minbpe-c code.
 ## Software
 
 - [minbpe](https://github.com/karpathy/minbpe) by Andrej Karpathy is the Python reference for this C port and its tests. [MIT license](https://github.com/karpathy/minbpe/blob/master/LICENSE).
-- [tiktoken](https://github.com/openai/tiktoken) provides the reference encoding definition, token IDs and optional benchmark comparison. [MIT license](https://github.com/openai/tiktoken/blob/main/LICENSE).
+- [tiktoken](https://github.com/openai/tiktoken) provides the reference encoding definition and token IDs for the compatibility tests and benchmarks. [MIT license](https://github.com/openai/tiktoken/blob/main/LICENSE).
 - [PCRE2](https://github.com/PCRE2Project/pcre2) is an external dependency for regular expressions. See its [BSD 3-Clause license with the PCRE2 exception](https://github.com/PCRE2Project/pcre2/blob/main/LICENCE.md).
 
 ### MIT notices for minbpe and tiktoken
