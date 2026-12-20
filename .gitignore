@@ -9,6 +9,7 @@
 /models/regex.vocab
 /test_tokenizer_tmp*
 /test_tokenizer_empty_tmp*
+/benchmarks/batch
 /benchmarks/training_memory
 /bin/minbpe
 /bin/minbpe.exe
