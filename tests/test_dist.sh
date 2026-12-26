@@ -15,13 +15,20 @@ ${MAKE:-make} -C "$name" all test
 ${MAKE:-make} -C "$name" install DESTDIR="$PWD/stage" PREFIX=/usr
 prefix=$PWD/stage/usr
 docs=$prefix/share/doc/minbpe-c
-for doc in LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md ROADMAP.md; do
+for doc in LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md ROADMAP.md README.md RELEASING.md ALGORITHM.md; do
     cmp "$name/$doc" "$docs/$doc"
 done
 grep -Fxq "## $version" "$docs/CHANGELOG.md" || {
     echo "Missing changelog entry for $version" >&2
     exit 1
 }
+# The install and publishing instructions must name the archive we built.
+for doc in README.md RELEASING.md; do
+    grep -Fq "$name.tar.gz.sha256" "$docs/$doc" || {
+        echo "Missing checksum filename for $version in $doc" >&2
+        exit 1
+    }
+done
 for stem in gpt4 o200k_base r50k_base; do
     for asset in "$stem.model" "$stem.byteshuffle"; do
         cmp "$name/models/$asset" "$prefix/share/minbpe/$asset"
