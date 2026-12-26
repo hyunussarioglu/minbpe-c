@@ -17,7 +17,7 @@ From the source directory, build the CLI and try the default encoding.
 
 ```sh
 make
-./bin/minbpe --version                 # minbpe 1.1.0
+./bin/minbpe --version                 # minbpe 1.2.0
 ./bin/minbpe count 'hello world'        # 2
 ./bin/minbpe encode 'hello world'       # 15339 1917
 ./bin/minbpe decode 15339 1917          # hello world
@@ -86,8 +86,8 @@ zero on success, 2 for invalid arguments and 1 for processing failures.
 
 ### Pretrained encodings
 
-Build from this checkout to try `o200k_base` or `r50k_base`. The v1.1.0
-release includes only `cl100k_base`. All three work offline with `--lines`.
+Version 1.2.0 includes all three encodings. Each works offline for single
+inputs and batches with `--lines`. The default is still `cl100k_base`.
 Use the same encoding for both directions because the IDs differ.
 
 ```sh
@@ -195,28 +195,31 @@ The `Makefile` will try to discover PCRE2 flags via `pkg-config` on POSIX system
 
 ### Building and installing
 
-If you already have a Git checkout, start in its root directory and skip
-the extraction step. On Linux or WSL, you can also download the
-`minbpe-c-1.1.0.tar.gz` and `minbpe-c-1.1.0.tar.gz.sha256` assets from
+If you have a Git checkout, skip to the build step in its root directory.
+To install from the v1.2.0 release on Linux or WSL, download
+`minbpe-c-1.2.0.tar.gz` and `minbpe-c-1.2.0.tar.gz.sha256` from
 [GitHub Releases](https://github.com/hyunussarioglu/minbpe-c/releases).
 Save both files in the same directory. The checksum covers the uploaded
 archive. GitHub generates a separate download labeled “Source code”.
 
 ```sh
-sha256sum -c minbpe-c-1.1.0.tar.gz.sha256 &&
-    tar -xzf minbpe-c-1.1.0.tar.gz &&
-    cd minbpe-c-1.1.0
+sha256sum -c minbpe-c-1.2.0.tar.gz.sha256 &&
+    tar -xzf minbpe-c-1.2.0.tar.gz &&
+    cd minbpe-c-1.2.0
 ```
 
-Build and test from the source directory. On Linux or macOS, install under
-your user prefix and verify the installed CLI.
+Build and test from the source directory. On Linux, WSL or macOS, install
+under your user prefix and verify each encoding with the installed CLI.
 
 ```sh
 make
 make test
 make install PREFIX="$HOME/.local"
-"$HOME/.local/bin/minbpe" --version                # minbpe 1.1.0
-"$HOME/.local/bin/minbpe" encode 'hello world'     # 15339 1917
+minbpe_bin="$HOME/.local/bin/minbpe"
+"$minbpe_bin" --version                                # minbpe 1.2.0
+"$minbpe_bin" encode 'hello world'                     # 15339 1917
+"$minbpe_bin" encode --model o200k_base 'hello world'  # 24912 2375
+"$minbpe_bin" encode --model r50k_base 'hello world'   # 31373 995
 ```
 
 To run `minbpe` by name in the current shell, use
@@ -240,19 +243,25 @@ Run `make distcheck` in a clean Git checkout on Linux to build and test the
 versioned source archive, its SHA-256 checksum and a staged installation.
 See [RELEASING.md](RELEASING.md) for the release procedure.
 
-### Upgrading from v1.0.0
+### Upgrading to v1.2.0
 
-- **CLI users** can build v1.1.0 in a fresh directory and install it with the
-  same `PREFIX` as before. Check `minbpe --version` after installing.
-- **C applications** need a full rebuild and relink against the v1.1.0
-  headers and `libminbpe.a`. Existing public function signatures are unchanged,
-  but `Tokenizer` now owns a compiled PCRE2 pattern. This changes the binary
-  layout of every tokenizer type. Update bindings that mirror these structs
-  and avoid mixing object files built with different header versions.
-- **Saved models** still use the `minbpe v1` format. The bundled GPT-4
-  files are unchanged. You can reuse existing models without retraining.
-  If a custom special-token name contains invalid UTF-8, correct the name
-  before loading the model. The same rule applies when registering a token.
+Build in a fresh directory and install with the same `PREFIX` as before.
+Check `minbpe --version` and try the commands above. If you set
+`MINBPE_MODEL_DIR`, copy the new `.model` and `.byteshuffle` pairs there
+or unset it to use the installed files.
+
+- **From v1.1.0**, the default encoding, `gpt4` alias and `cl100k_base`
+  files are unchanged. Existing `minbpe v1` models need no retraining.
+  C function signatures and public struct layouts are unchanged. Relink
+  static applications with the new `libminbpe.a` to use the new encodings.
+- **From v1.0.0**, rebuild all C objects with the new headers and relink.
+  The `Tokenizer` layout changed in v1.1.0. Update any bindings that mirror
+  the structs. Custom special-token names must be valid UTF-8.
+
+If your C code sizes buffers using `MAX_VOCAB_SIZE`, recompile against
+the v1.2.0 headers. This limit now accommodates larger loaded vocabularies.
+It counts entries, so sparse special IDs can exceed it. The training limit
+remains 131,072 tokens.
 
 ### API and error handling
 

@@ -6,7 +6,7 @@ describe planned work and have no fixed release dates.
 | Version | Status | Focus |
 | --- | --- | --- |
 | [v1.1.0](https://github.com/hyunussarioglu/minbpe-c/releases/tag/v1.1.0) | Released | Batch processing, token counting, performance and C API improvements |
-| v1.2.0 | In development | Additional pretrained tokenizers including `o200k_base` and `r50k_base` |
+| [v1.2.0](CHANGELOG.md#120) | Release preparation | Additional pretrained tokenizers including `o200k_base` and `r50k_base` |
 | v1.3.0 | Planned | Large-corpus training and further memory optimizations |
 | v1.4.0 | Planned | Official Python bindings |
 
@@ -21,7 +21,9 @@ describe planned work and have no fixed release dates.
   and verify token IDs, decoded bytes and batch boundaries against `tiktoken`.
 - [x] Test each encoding from a source build and through the installed CLI
   and C library.
-- [ ] [Prepare and verify the v1.2.0 release](RELEASING.md).
+- [x] [Prepare and test the v1.2.0 release PR](RELEASING.md#prepare-the-release-pr).
+- [ ] [Verify the merged commit](RELEASING.md#verify-the-merged-commit), then
+  [tag and publish v1.2.0](RELEASING.md#tag-and-publish).
 
 ## v1.3.0
 

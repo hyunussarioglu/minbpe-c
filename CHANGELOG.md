@@ -1,18 +1,38 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
-- Use `--model o200k_base` or `--model r50k_base` (alias `gpt2`) for offline
-  encoding, counting and decoding, including `--lines`. The default remains
-  `cl100k_base`, selectable by either `--model cl100k_base` or `--model gpt4`.
-- Load the new model pairs through `gpt4_tokenizer_load` for single inputs
-  and batches. The public struct layout, training limit and `minbpe v1`
-  file format are unchanged.
-- Install all three pretrained model pairs and the [roadmap](ROADMAP.md).
-  `make distcheck` exercises each through the installed CLI and C library.
-- Rebuild all three models with [the exporter](tools/export_model.py).
-  `make test-tiktoken` checks that the files reproduce byte for byte and
-  verifies each vocabulary and batch results.
+This release adds two offline encodings, `o200k_base` and `r50k_base`
+(GPT-2), alongside the default `cl100k_base`.
+
+### Upgrading from 1.1.0
+
+- Install the CLI and all three model pairs with `make install`. If you
+  override `MINBPE_MODEL_DIR`, add the new pairs to that directory.
+- The `gpt4` alias, bundled `cl100k_base` files and `minbpe v1` format
+  are unchanged. Existing models need no retraining.
+- Public C function signatures and struct layouts are unchanged. Relink
+  static applications to use the new encodings. Recompile code that uses
+  `MAX_VOCAB_SIZE` to pick up the larger limit for loaded vocabularies.
+  Training still supports up to 131,072 tokens.
+
+### Pretrained encodings
+
+- Select `--model o200k_base` or `--model r50k_base` for encoding, counting
+  and decoding, including `--lines`. The CLI also accepts `gpt2` for
+  `r50k_base` and `cl100k_base` for `gpt4`.
+- Use `gpt4_tokenizer_load` with the matching `.model` and `.byteshuffle`
+  files for single inputs and batches. Each encoding uses its own split
+  rules, merge ranks and special tokens.
+
+### Verification
+
+- Rebuild all three models from verified ranks with the
+  [exporter](tools/export_model.py). `make test-tiktoken` reproduces all
+  six files and checks the 350,518 assigned IDs, unused IDs and batch
+  results against `tiktoken` 0.14.0.
+- `make distcheck` exercises every encoding through the installed CLI and
+  a separately compiled C application.
 
 ## 1.1.0
 
